@@ -451,6 +451,42 @@ class PhoneHttpAndWebDavServer(
                 sendJson(output, 200, vfs.listAsJson(dir))
             }
 
+            // v3.0.0: find a file by name, in one folder or down the whole tree. The PC reaches this
+            // through its own /api/vfs/phone/search, which proxies here, so one contract serves both
+            // drives - and the phone's own browser calls it directly.
+            pathPart == "/chainit/search" && method == "GET" -> {
+                val dir = uri.getQueryParameter("path") ?: "/"
+                val q = uri.getQueryParameter("q") ?: ""
+                val recursive = (uri.getQueryParameter("recursive") ?: "0") == "1" ||
+                    (uri.getQueryParameter("recursive") ?: "0") == "true"
+                val limit = (uri.getQueryParameter("limit") ?: "").toIntOrNull() ?: 0
+
+                if (q.isBlank()) {
+                    // A 400 rather than a listing of everything: an empty query is not a search that
+                    // happens to match every file on the phone, it is a request that did not say what
+                    // it wanted. Answering 200 with 40,000 matches would look like success.
+                    val err = JSONObject()
+                    err.put("error", "A search needs something to look for.")
+                    err.put("hint", "Pass q=<text>. An empty query is a directory listing, not a search.")
+                    sendJson(output, 400, err)
+                    return
+                }
+
+                val result = runCatching { vfs.search(dir, q, recursive, limit) }.getOrElse { t ->
+                    val err = JSONObject()
+                    err.put("error", t.message ?: "That folder could not be searched.")
+                    err
+                }
+                val matched = result.optInt("matched", 0)
+                val walked = result.optInt("foldersWalked", 0)
+                lastActivitySummary = if (result.has("error")) {
+                    "Search refused in ${dir.replace('/', '\\')}"
+                } else {
+                    "Searched ${dir.replace('/', '\\')} for \"$q\" - $matched match(es) in $walked folder(s)"
+                }
+                sendJson(output, if (result.has("error")) 404 else 200, result)
+            }
+
             pathPart == "/chainit/raw" && (method == "GET" || method == "HEAD") -> {
                 val fPath = uri.getQueryParameter("path") ?: "/"
                 val download = uri.getQueryParameter("download") == "1"

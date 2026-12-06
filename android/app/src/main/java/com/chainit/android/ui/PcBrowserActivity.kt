@@ -76,6 +76,22 @@ class PcBrowserActivity : Activity() {
     private var sortMode = SortMode.NAME
     private var sortAsc = true
     private var foldersFirst = true
+
+    /**
+     * Search state (v3.0.0).
+     *
+     * A search replaces the listing rather than filtering it, because the results come from the PC and
+     * may be from folders this screen has never opened. [searchActive] is what tells the two apart, so
+     * "Up" and a tap on a folder leave the search instead of searching inside a result set that has no
+     * single folder to search inside.
+     */
+    private var searchActive = false
+    private var searchQuery = ""
+    private var searchRecursive = false
+    private var searchSummary: String? = null
+
+    /** This PC's own power and standby state, fetched from /api/pc/status (v3.0.0). */
+    private var pcStatus: PcVfsClient.PcStatus? = null
     private var selecting = false
     private val selection = LinkedHashSet<String>()
 
@@ -106,6 +122,9 @@ class PcBrowserActivity : Activity() {
     private lateinit var newFolderButton: TextView
     private lateinit var sendHereButton: TextView
     private lateinit var sortButton: TextView
+    private lateinit var searchBox: android.widget.EditText
+    private lateinit var searchScopeButton: TextView
+    private lateinit var searchClearButton: TextView
     private lateinit var drivesButton: TextView
     private lateinit var recentButton: TextView
     private lateinit var headerName: TextView
@@ -153,6 +172,7 @@ class PcBrowserActivity : Activity() {
         main.addView(buildHeaderBar())
         main.addView(buildPathBar())
         main.addView(buildActionBar())
+        main.addView(buildSearchBar())
         main.addView(buildColumnHeader())
         main.addView(Ds.divider(this, Ds.border))
 
@@ -271,6 +291,107 @@ class PcBrowserActivity : Activity() {
         col.addView(row)
         col.addView(row2)
         return col
+    }
+
+    /**
+     * The search bar (v3.0.0).
+     *
+     * The phone could already sort by name, size, type and date, and the PC could already type-ahead
+     * filter the folder it had open - and neither could answer "where is that file", which is the
+     * question people actually ask a file manager. The scope button is next to the query rather than
+     * buried in a sheet because the two answers differ enough to matter: this folder is instant, the
+     * whole tree walks it and says how far it got.
+     */
+    private fun buildSearchBar(): View {
+        val row = Ds.row(this).apply {
+            setPadding(Ds.dp(context, 14f), Ds.dp(context, 0f), Ds.dp(context, 14f), Ds.dp(context, 8f))
+        }
+
+        searchBox = Ds.input(this, "Search this folder…", "").apply {
+            maxLines = 1
+            setSingleLine(true)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            layoutParams = Ds.lp(this@PcBrowserActivity, weight = 1f)
+            // Search on the keyboard's own action, not on every keystroke: over RFCOMM each query is a
+            // round trip on the one serialized stream a transfer also needs, and a walk of the whole
+            // tree per character typed would be both slow and rude.
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                    runSearch(text?.toString()?.trim() ?: "")
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        row.addView(searchBox)
+
+        searchScopeButton = actionButton("This folder") { toggleSearchScope() }
+        searchScopeButton.layoutParams = Ds.lp(this, width = ViewGroup.LayoutParams.WRAP_CONTENT, startDp = 8f)
+        row.addView(searchScopeButton)
+
+        searchClearButton = actionButton("Clear") { clearSearch() }
+        searchClearButton.layoutParams = Ds.lp(this, width = ViewGroup.LayoutParams.WRAP_CONTENT, startDp = 8f)
+        searchClearButton.visibility = View.GONE
+        row.addView(searchClearButton)
+
+        return row
+    }
+
+    private fun toggleSearchScope() {
+        searchRecursive = !searchRecursive
+        searchScopeButton.text = if (searchRecursive) "Whole tree" else "This folder"
+        searchBox.setHint(if (searchRecursive) "Search every folder…" else "Search this folder…")
+        // Re-run rather than leave results that no longer match the stated scope: a label saying
+        // "whole tree" over results from one folder is a lie the user cannot see.
+        if (searchActive) runSearch(searchQuery)
+    }
+
+    private fun runSearch(query: String) {
+        if (busy) return
+        if (query.isBlank()) {
+            toast("Type something to search for first")
+            return
+        }
+        busy = true
+        hideSheet()
+        searchQuery = query
+        searchActive = true
+        searchClearButton.visibility = View.VISIBLE
+        showBusy(if (searchRecursive) "Searching every folder for \"$query\"…" else "Searching $cwd for \"$query\"…")
+        val scope = cwd
+        Thread {
+            val result = PcVfsClient.search(this, target, scope, query, searchRecursive)
+            ui.post {
+                busy = false
+                hideBusy()
+                lastTransport = result.transport
+                lastProblem = result.problem
+                if (result.ok) {
+                    items = result.items
+                    searchSummary = result.summary
+                    selection.clear()
+                    selecting = false
+                    updateSelectionBar()
+                    renderList()
+                } else {
+                    items = emptyList()
+                    searchSummary = result.problem
+                    renderList()
+                }
+                renderHeader()
+            }
+        }.start()
+    }
+
+    /** Leaves the search and goes back to browsing the folder the search started from. */
+    private fun clearSearch() {
+        searchActive = false
+        searchQuery = ""
+        searchSummary = null
+        searchBox.setText("")
+        searchClearButton.visibility = View.GONE
+        navigate(cwd)
     }
 
     private fun buildColumnHeader(): View {
@@ -434,8 +555,15 @@ class PcBrowserActivity : Activity() {
         transportPill.setTextColor(color)
         transportPill.background = Ds.surface(this, Ds.withAlpha(color), Color.TRANSPARENT, Ds.radiusPill, 0f)
 
-        pathText.text = cwd
-        upButton.alpha = if (cwd == "/") 0.4f else 1f
+        // While searching, the path bar names what was searched rather than where the results live -
+        // results can come from any folder, so a bare path would imply they all came from one place.
+        pathText.text = if (searchActive && searchQuery.isNotBlank()) {
+            (if (searchRecursive) "every folder under " else "") + cwd + "  ·  \"$searchQuery\""
+        } else {
+            cwd
+        }
+        // Up out of a search leaves the search; Up out of a folder still goes to the parent.
+        upButton.alpha = if (searchActive || cwd == "/") 0.4f else 1f
         sortButton.text = "Sort: ${sortMode.label}${if (sortAsc) " ↑" else " ↓"}"
         headerName.text = "NAME${if (sortMode == SortMode.NAME) (if (sortAsc) " ↑" else " ↓") else ""}"
         headerSize.text = "SIZE${if (sortMode == SortMode.SIZE) (if (sortAsc) " ↑" else " ↓") else ""}"
@@ -446,7 +574,15 @@ class PcBrowserActivity : Activity() {
         listContainer.removeAllViews()
 
         if (items.isEmpty()) {
-            listContainer.addView(emptyCard())
+            listContainer.addView(
+                if (searchActive && searchQuery.isNotBlank() && lastProblem == null) {
+                    // A search with no hits gets its own sentence: "this folder is empty" over a whole
+                    // tree search is not merely unhelpful, it is wrong.
+                    searchEmptyCard()
+                } else {
+                    emptyCard()
+                }
+            )
             renderStatus()
             return
         }
@@ -455,8 +591,16 @@ class PcBrowserActivity : Activity() {
         for (item in shown) {
             listContainer.addView(buildRow(item))
         }
+        // The search footer is the honest one: it says how many matched, how many are shown and
+        // whether the walk stopped early, because "no matches here" and "I stopped looking" are
+        // different answers and a phone screen cannot tell them apart without this line.
+        val footer = if (searchActive) {
+            searchSummary ?: "${shown.size} match(es) for \"$searchQuery\""
+        } else {
+            "${shown.size} item(s) listed  •  the PC serves at most 400 entries per folder"
+        }
         listContainer.addView(
-            Ds.text(this, "${shown.size} item(s) listed  •  the PC serves at most 400 entries per folder", 10f, Ds.textMuted, mono = true).apply {
+            Ds.text(this, footer, 10f, Ds.textMuted, mono = true).apply {
                 setPadding(Ds.dp(context, 14f), Ds.dp(context, 12f), Ds.dp(context, 14f), Ds.dp(context, 18f))
                 layoutParams = Ds.lp(this@PcBrowserActivity)
             }
@@ -481,7 +625,24 @@ class PcBrowserActivity : Activity() {
             PcVfsClient.Transport.BLUETOOTH -> "Bluetooth RFCOMM"
             PcVfsClient.Transport.NONE -> "no link"
         }
-        statusText.text = "${items.size} item(s)  •  $folders folder(s)  •  ${PcVfsClient.humanSize(bytes)}  •  $transport  •  ${lastRttMs} ms"
+        val listed = if (searchActive) {
+            "${items.size} match(es) for \"$searchQuery\""
+        } else {
+            "${items.size} item(s)  •  $folders folder(s)  •  ${PcVfsClient.humanSize(bytes)}"
+        }
+        // v3.0.0: the PC's own battery, on the phone. The handset has always reported its charge so the
+        // PC could judge whether a long session would survive; the phone had no idea whether the PC it
+        // was talking to was a desktop on mains or a laptop at 9%, and the phone is the screen in your
+        // hand when the PC's lid is shut. Nothing is invented: a PC that reports no battery says so in
+        // its own words rather than showing a gauge for hardware that is not there.
+        val st = pcStatus
+        val pcLine = when {
+            st == null -> ""
+            st.problem != null -> "  •  PC: ${st.problem}"
+            else -> "  •  PC: ${st.powerLine}"
+        }
+        val standbyLine = if (st != null && st.standbyLine.isNotBlank()) "  •  ${st.standbyLine}" else ""
+        statusText.text = "$listed  •  $transport  •  ${lastRttMs} ms$pcLine$standbyLine"
         statusText.setTextColor(Ds.textMuted)
     }
 
@@ -586,6 +747,48 @@ class PcBrowserActivity : Activity() {
     }
 
     /** The state that used to send the user to a browser now explains itself and offers a way in. */
+    /**
+     * The card shown when a search found nothing (v3.0.0).
+     *
+     * Not `emptyCard()`'s "this folder is empty": over a whole-tree search that sentence is not merely
+     * unhelpful, it is wrong - the PC walked every folder it could read and there may be thousands. The
+     * scope decides what to offer next, because the useful next step from "nothing in this folder" is a
+     * wider search, and from "nothing anywhere" is a different spelling.
+     */
+    private fun searchEmptyCard(): View {
+        val card = Ds.card(this, 18f, Ds.surface, Ds.border).apply {
+            layoutParams = Ds.lp(this@PcBrowserActivity, topDp = 12f, startDp = 14f, endDp = 14f)
+        }
+        card.addView(Ds.sectionLabel(this, "Nothing named \"$searchQuery\""))
+        card.addView(
+            Ds.text(
+                this,
+                if (searchRecursive) {
+                    "No file or folder under $cwd matches that, anywhere the PC could read. " +
+                        "Check the spelling, or try fewer letters - the PC matches a substring, not a whole name."
+                } else {
+                    "Nothing in $cwd matches that. Try \"Whole tree\" above to search every folder under it."
+                },
+                13f,
+                Ds.textSecondary
+            ).apply {
+                layoutParams = Ds.lp(this@PcBrowserActivity, topDp = 10f)
+                setLineSpacing(0f, 1.3f)
+            }
+        )
+        if (!searchRecursive) {
+            val wider = actionButton("Search the whole tree") {
+                searchRecursive = true
+                searchScopeButton.text = "Whole tree"
+                searchBox.setHint("Search every folder…")
+                runSearch(searchQuery)
+            }
+            wider.layoutParams = Ds.lp(this@PcBrowserActivity, topDp = 14f)
+            card.addView(wider)
+        }
+        return card
+    }
+
     private fun emptyCard(): View {
         val card = Ds.card(this, 18f, Ds.surface, Ds.border).apply {
             layoutParams = Ds.lp(this@PcBrowserActivity, topDp = 12f, startDp = 14f, endDp = 14f)
@@ -657,7 +860,14 @@ class PcBrowserActivity : Activity() {
         if (busy) return
         busy = true
         hideSheet()
+        // Leaving a search to browse a folder: the results are replaced by a listing, so the search's
+        // own state has to go with them or the footer would describe a query nobody is looking at.
+        searchActive = false
+        searchQuery = ""
+        searchSummary = null
+        searchClearButton.visibility = View.GONE
         showBusy("Listing ${if (dir == "/") "the PC root" else dir}…")
+        refreshPcStatus()
         Thread {
             val listing = PcVfsClient.list(this, target, dir)
             ui.post {
@@ -685,7 +895,32 @@ class PcBrowserActivity : Activity() {
         }.start()
     }
 
+    /**
+     * Reads the PC's own battery and standby state (v3.0.0).
+     *
+     * Fire-and-forget on its own thread and never part of the listing's busy state: a PC that does not
+     * serve `/api/pc/status` (older than 3.0) must not turn into a failed listing, and a slow answer
+     * must not delay one. Whatever arrives is folded into the status line on the UI thread, so a
+     * listing that finishes first is not overwritten by a status that lands later.
+     */
+    private fun refreshPcStatus() {
+        val snapshotTarget = target
+        Thread {
+            val st = runCatching { PcVfsClient.pcStatus(this, snapshotTarget) }.getOrNull()
+            ui.post {
+                pcStatus = st
+                renderStatus()
+            }
+        }.start()
+    }
+
     private fun goUp() {
+        if (searchActive) {
+            // "Up" from a result list is the way out of the search, not a walk into a folder the
+            // results merely happen to be inside.
+            clearSearch()
+            return
+        }
         if (cwd == "/") {
             toast("Already at the PC's shared root (your Windows profile folder)")
             return

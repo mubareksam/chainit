@@ -24,6 +24,159 @@ interface Props {
   notify: (msg: string, kind?: 'success' | 'error' | 'info') => void;
 }
 
+/**
+ * The Bluetooth standby, drawn as evidence rather than as a switch (v3.0.0).
+ *
+ * Every line here exists because a claim without it would be uncheckable:
+ *  - `source` says whether the endpoint was pinned by the user, remembered from a previous session,
+ *    reported by the phone or read from Windows' paired list. "Armed from a remembered handset" and
+ *    "armed after a twelve-second sweep" are different features wearing the same word.
+ *  - `warm` is separated from `armed`, because armed is an intention and warm is a keep-alive that was
+ *    actually answered.
+ *  - the handover counts are the whole release in one number pair: a warm standby must keep
+ *    `failoverDials` at zero, and any non-zero count says a switch cost a wait.
+ *  - when the link is not warm, the reason is shown verbatim. Nothing here guesses a cause, because a
+ *    confident wrong diagnosis is worse than an honest "no handset is paired".
+ */
+const StandbyCard: React.FC<{
+  snapshot: SystemSnapshot;
+  onArm: (armed: boolean) => void;
+  onForget: () => void;
+}> = ({ snapshot, onArm, onForget }) => {
+  const sb = snapshot.standby;
+  const wanted = !!snapshot.btAlwaysArmed;
+  const armed = !!sb?.armed;
+  const warm = !!sb?.warm;
+
+  const sourceLabel = (src?: string) => {
+    switch (src) {
+      case 'pinned':
+        return 'you chose this handset';
+      case 'persisted':
+        return 'remembered from a previous session';
+      case 'learned':
+        return 'the phone reported itself';
+      case 'paired':
+        return "Windows' paired-device list";
+      default:
+        return 'nothing to keep warm';
+    }
+  };
+
+  const headline = !wanted
+    ? 'Off — a Wi-Fi drop needs a fresh discovery and dial'
+    : warm
+      ? 'Warm — a Wi-Fi drop hands over with no dial and no wait'
+      : armed
+        ? 'Arming — the link is being held open, no keep-alive answered yet'
+        : 'On, but nothing is linked yet';
+
+  const tone = !wanted ? 'amber' : warm ? 'emerald' : 'slate';
+
+  return (
+    <div
+      className={`ci-card-pad rounded-2xl border ${
+        tone === 'emerald'
+          ? 'border-emerald-500/60 bg-emerald-950/20'
+          : tone === 'amber'
+            ? 'border-amber-500/50 bg-amber-950/10'
+            : 'border-slate-800 bg-slate-900/80'
+      }`}
+    >
+      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2">
+            <Zap
+              className={`w-4 h-4 ${
+                tone === 'emerald' ? 'text-emerald-400' : tone === 'amber' ? 'text-amber-400' : 'text-slate-400'
+              }`}
+            />
+            <h2 className="text-base font-semibold text-slate-100">Bluetooth standby — the link that is already there</h2>
+          </div>
+          <p
+            className={`text-sm font-medium ${
+              tone === 'emerald' ? 'text-emerald-300' : tone === 'amber' ? 'text-amber-300' : 'text-slate-300'
+            }`}
+          >
+            {headline}
+          </p>
+          <p className="ci-body max-w-3xl leading-relaxed">
+            Bluetooth stays connected <em>alongside</em> whichever transport is carrying traffic, so switching
+            Wi-Fi off loses nothing. This is the switch that turns "it reconnects eventually" into "it was
+            never gone".
+          </p>
+        </div>
+
+        <div className="flex flex-col gap-2 shrink-0">
+          <button
+            onClick={() => void onArm(!wanted)}
+            className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition ${
+              wanted
+                ? 'bg-slate-800 text-slate-200 hover:bg-slate-700 border border-slate-700'
+                : 'bg-emerald-500 text-slate-950 shadow hover:bg-emerald-400'
+            }`}
+          >
+            {wanted ? 'Release the standby link' : 'Keep Bluetooth warm beside Wi-Fi'}
+          </button>
+          {sb?.endpoint && (
+            <button
+              onClick={onForget}
+              className="px-4 py-1.5 rounded-lg text-[11px] font-medium text-slate-400 hover:text-slate-200 border border-slate-800 hover:border-slate-700 transition"
+              title="Drops the remembered handset so the standby resolves it again. Nothing is unpaired."
+            >
+              Forget this handset
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-4 pt-3 border-t border-slate-800/80 grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+        <div>
+          <div className="text-[10px] text-slate-500 uppercase">Holding open</div>
+          <div className="font-mono text-slate-200 truncate" title={sb?.endpoint || ''}>
+            {sb?.endpoint || '—'}
+          </div>
+          <div className="text-[10px] text-slate-500 mt-0.5">{sourceLabel(sb?.source)}</div>
+        </div>
+        <div>
+          <div className="text-[10px] text-slate-500 uppercase">Keep-alives</div>
+          <div className="font-mono text-slate-200">
+            {sb?.keepaliveReplies ?? 0} / {sb?.keepalives ?? 0} answered
+          </div>
+          <div className="text-[10px] text-slate-500 mt-0.5">
+            {typeof sb?.ageMs === 'number' && sb.ageMs >= 0
+              ? `last ${Math.round(sb.ageMs / 1000)}s ago`
+              : 'none answered yet'}
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] text-slate-500 uppercase">Handovers</div>
+          {/* The number that makes "no waiting time" checkable instead of aspirational. */}
+          <div
+            className={`font-mono ${(sb?.failovers ?? 0) > 0 && (sb?.failoverDials ?? 0) === 0 ? 'text-emerald-300' : (sb?.failoverDials ?? 0) > 0 ? 'text-amber-300' : 'text-slate-200'}`}
+          >
+            {sb?.failovers ?? 0} handover{(sb?.failovers ?? 0) === 1 ? '' : 's'}
+          </div>
+          <div className="text-[10px] text-slate-500 mt-0.5">
+            {sb?.failoverDials ?? 0} needed a dial
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] text-slate-500 uppercase">State</div>
+          <div className="font-mono text-slate-200">
+            {warm ? 'warm' : armed ? 'armed' : wanted ? 'not linked' : 'off'}
+          </div>
+          <div className="text-[10px] text-slate-500 mt-0.5">{sb?.dials ?? 0} dial(s) total</div>
+        </div>
+      </div>
+
+      {sb?.reason && !warm && (
+        <p className="mt-3 text-[11px] text-amber-300/90 leading-relaxed">{sb.reason}</p>
+      )}
+    </div>
+  );
+};
+
 export const ConnectivityView: React.FC<Props> = ({ snapshot, onSnapshot, notify }) => {
   const [phoneIp, setPhoneIp] = useState('');
   const [siblingKey, setSiblingKey] = useState('CHAINIT-SIBLING');
@@ -54,6 +207,51 @@ export const ConnectivityView: React.FC<Props> = ({ snapshot, onSnapshot, notify
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Mode update failed', 'error');
+    }
+  };
+
+  /**
+   * Switches the Bluetooth standby, then reports what it actually cost (v3.0.0).
+   *
+   * The toast names the consequence rather than just the new setting, because "off" is not a neutral
+   * choice: it is the difference between a Wi-Fi drop being a handover with no dial and a Wi-Fi drop
+   * being a discovery, a dial and several seconds of nothing.
+   */
+  const handleStandby = async (armed: boolean) => {
+    try {
+      await api.setBluetoothStandby({ armed });
+      const next = await api.getState();
+      onSnapshot(next);
+      notify(
+        armed
+          ? 'Bluetooth standby armed — the RFCOMM link stays warm beside Wi-Fi, so switching Wi-Fi off costs no wait'
+          : 'Bluetooth standby released — a Wi-Fi drop now needs a fresh discovery and dial before files move',
+        armed ? 'success' : 'info'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Standby update failed', 'error');
+    }
+  };
+
+  /** Drops the remembered handset so the standby resolves its endpoint again from scratch. */
+  const handleForgetStandby = async () => {
+    try {
+      const res = (await api.setBluetoothStandby({ forget: true })) as {
+        forgot?: string;
+        resolvesTo?: { endpoint?: string; source?: string };
+        message?: string;
+      };
+      const next = await api.getState();
+      onSnapshot(next);
+      notify(
+        res.message ||
+          (res.forgot
+            ? `Forgot ${res.forgot}; the standby now resolves to ${res.resolvesTo?.endpoint || 'nothing'}`
+            : 'No handset was remembered, so there was nothing to forget'),
+        'info'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Forget failed', 'error');
     }
   };
 
@@ -145,6 +343,13 @@ export const ConnectivityView: React.FC<Props> = ({ snapshot, onSnapshot, notify
           </button>
         </div>
       </div>
+
+      {/* Bluetooth standby — the link that is already there (v3.0.0) */}
+      <StandbyCard
+        snapshot={snapshot}
+        onArm={handleStandby}
+        onForget={handleForgetStandby}
+      />
 
       {/* Transport Scorecards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">

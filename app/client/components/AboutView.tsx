@@ -9,7 +9,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { SystemSnapshot } from '../../shared/types';
-import { APP_VERSION } from '../App';
+import { APP_BUILD, APP_VERSION } from '../App';
 import { batteryKnown, batteryTooltip, chargeLabel, telemetryCarrierLabel } from '../utils/format';
 
 interface Props {
@@ -52,6 +52,57 @@ export const AboutView: React.FC<Props> = ({ snapshot }) => {
         ? `${snapshot.environment.phoneBatteryPct}% · ${chargeLabel(snapshot.environment)}`
         : 'not reported',
       hint: telemetryCarrierLabel(snapshot.environment) || batteryTooltip(snapshot.environment),
+    },
+    {
+      // v3.0.0: the mirror image of the row above. The phone has always reported its charge so the PC
+      // could judge whether a long session would survive; the PC reported nothing, and the phone is the
+      // screen in your hand when this lid is shut. `known:false` means no battery exists or none was
+      // reported, and the row says so in words - a gauge drawn for a desktop is a lie with a number on it.
+      label: 'This PC\'s battery',
+      value: snapshot.pcPower?.known
+        ? `${snapshot.pcPower.pct}% · ${
+            snapshot.pcPower.onAc ? 'on mains' : 'on battery'
+          }${snapshot.pcPower.charging ? ' · charging' : ''}`
+        : snapshot.pcPower?.formFactor === 'desktop'
+          ? 'no battery · runs on mains'
+          : 'not reported',
+      hint: snapshot.pcPower?.known
+        ? `${snapshot.pcPower.formFactor}${snapshot.pcPower.saving ? ' · battery saver is on, so transfers may be slower' : ''}`
+        : 'Windows reported no battery for this machine',
+    },
+    {
+      // `enabled` is the choice and `installed` is what the registry says. Shown separately because a
+      // tick that was never written is exactly how "it did not start this morning" gets reported as a
+      // ChainIt bug rather than as a policy that blocked the Run key.
+      label: 'Starts with Windows',
+      value: snapshot.autostart?.installed
+        ? 'yes · starts in the tray at logon'
+        : snapshot.autostart?.enabled
+          ? 'asked for, but not written'
+          : 'no',
+      hint: snapshot.autostart?.problem
+        ? snapshot.autostart.problem
+        : snapshot.autostart?.installed
+          ? snapshot.autostart.command || 'HKCU Run key'
+          : 'Link tab → "Start with Windows"',
+    },
+    {
+      label: 'Bluetooth standby',
+      // armed is the intention, warm is the proof: a keep-alive that was actually answered.
+      value: snapshot.standby?.warm
+        ? 'warm · no dial on handover'
+        : snapshot.standby?.armed
+          ? 'arming'
+          : snapshot.btAlwaysArmed
+            ? 'on · nothing linked yet'
+            : 'off',
+      hint: snapshot.standby
+        ? `${snapshot.standby.keepaliveReplies ?? 0}/${snapshot.standby.keepalives ?? 0} keep-alives answered · ${
+            snapshot.standby.failovers ?? 0
+          } handover(s), ${snapshot.standby.failoverDials ?? 0} needed a dial · from ${
+            snapshot.standby.source ?? 'nothing'
+          }${snapshot.standby.reason && !snapshot.standby.warm ? ` · ${snapshot.standby.reason}` : ''}`
+        : undefined,
     },
     {
       label: 'Bluetooth RFCOMM',
@@ -120,7 +171,7 @@ export const AboutView: React.FC<Props> = ({ snapshot }) => {
           <div className="text-right">
             <div className="ci-section-label">Version</div>
             <div className="ci-mono text-sm text-slate-200">
-              {APP_VERSION} <span className="text-[var(--ci-text-4)]">· code 8</span>
+              {APP_VERSION} <span className="text-[var(--ci-text-4)]">· build {APP_BUILD}</span>
             </div>
           </div>
         </div>
