@@ -107,6 +107,15 @@ export class BtLinkModel {
   /** Reused keep-alive channels handed straight back without any dial. */
   pooledReuses = 0;
   requestsServed = 0;
+  /**
+   * Keep-alives the standby loop sent, and how many the far end answered (v3.0.0). Separate from
+   * `requestsServed` because a keep-alive is not a user's request: it is the engine proving to itself
+   * that a link it is not currently using would work this instant.
+   */
+  keepalives = 0;
+  keepaliveReplies = 0;
+  /** Milliseconds since the last answered keep-alive; 0 when none has ever been answered. */
+  lastKeepaliveMs = 0;
   lastDialError = '';
   lastDialErrorAtMs = 0;
   lastRttMs = 0;
@@ -260,6 +269,72 @@ export class BtLinkModel {
       'SDP: the phone published no SDP record for ChainIt; verified channel sweep found no ChainIt listener',
       started
     );
+  }
+
+  /* --------------------------------------------------------------------- *
+   *  Parked channels (v3.0.0)
+   *
+   *  A standby link is only worth anything if taking it over costs no dial. The native engine keeps
+   *  idle RFCOMM channels in a pool for exactly this reason, and these methods are the model of that
+   *  pool: `parkedChannels` is what makes "the failover needed zero dials" a countable claim instead
+   *  of an assertion about intent.
+   * --------------------------------------------------------------------- */
+
+  /** endpoint -> how many channels are open, idle and addressed to it. */
+  private parked = new Map<string, number>();
+
+  /** Parks one open channel, so the next request to that endpoint needs no dial at all. */
+  parkChannel(endpoint: string): void {
+    const key = normalizeBtLink(endpoint) ?? endpoint;
+    if (!key) return;
+    this.parked.set(key, (this.parked.get(key) ?? 0) + 1);
+  }
+
+  /**
+   * Takes a parked channel for this endpoint. True when one was warm - the request that follows is
+   * then served with no dial, which is the whole point of holding the link open.
+   */
+  takeParkedChannel(endpoint: string): boolean {
+    const key = normalizeBtLink(endpoint) ?? endpoint;
+    const have = this.parked.get(key) ?? 0;
+    if (have <= 0) return false;
+    if (have === 1) this.parked.delete(key);
+    else this.parked.set(key, have - 1);
+    return true;
+  }
+
+  /**
+   * Whether a channel to this endpoint is parked, without taking it (v3.0.0).
+   *
+   * A failover peeks; a request takes. The distinction is not pedantry: a takeover is a change of
+   * which link carries traffic, not a request served, so consuming the standby's channel would leave
+   * the loop with nothing warm and its very next keep-alive would have to dial - putting a dial back
+   * into exactly the moment the standby exists to make dial-free.
+   */
+  hasParkedChannel(endpoint: string): boolean {
+    const key = normalizeBtLink(endpoint) ?? endpoint;
+    return (this.parked.get(key) ?? 0) > 0;
+  }
+
+  /** Drops every parked channel: the radio went away, or the peer re-paired and moved. */
+  clearParked(): void {
+    this.parked.clear();
+  }
+
+  /** How many channels are open, idle and ready to carry a request this instant. */
+  get parkedChannels(): number {
+    let n = 0;
+    for (const count of this.parked.values()) n += count;
+    return n;
+  }
+
+  /** One standby keep-alive: counted whether or not the far end answered. */
+  noteKeepalive(answered: boolean): void {
+    this.keepalives += 1;
+    if (answered) {
+      this.keepaliveReplies += 1;
+      this.lastKeepaliveMs = Date.now();
+    }
   }
 
   /** Records that a request was served over an already-open channel (no dial). */

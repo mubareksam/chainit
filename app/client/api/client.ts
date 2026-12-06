@@ -61,6 +61,51 @@ export const api = {
       body: JSON.stringify({ mode, manualTransportId }),
     }).then((r) => parseJsonOrThrow<SystemSnapshot>(r)),
 
+  /**
+   * Switches the Bluetooth standby on or off, or forgets the remembered handset (v3.0.0).
+   *
+   * `armed` and `forget` are different requests and so are their replies: arming returns the standby
+   * block, forgetting returns what was dropped and what the link resolves to now. Forgetting redirects
+   * the standby rather than switching it off, which is why `armed` stays true in that reply.
+   */
+  setBluetoothStandby: (patch: { armed?: boolean; forget?: boolean }) =>
+    fetch('/api/settings/bluetooth-standby', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }).then((r) => parseJsonOrThrow<Record<string, unknown>>(r)),
+
+  /** This PC's own power and standby state, read fresh rather than from the snapshot (v3.0.0). */
+  getPcStatus: () => fetch('/api/pc/status').then((r) => parseJsonOrThrow<Record<string, unknown>>(r)),
+
+  /**
+   * Whether ChainIt starts with Windows (v3.0.0).
+   *
+   * GET re-reads the registry; POST changes the choice and then re-reads it too, because a key that
+   * could not be written has to come back as `installed:false` with a `problem` rather than as a tick.
+   * A platform with no supported place to put the key answers 501, not 200.
+   */
+  getAutostart: () => fetch('/api/app/autostart').then((r) => parseJsonOrThrow<Record<string, unknown>>(r)),
+
+  setAutostart: (enabled: boolean) =>
+    fetch('/api/app/autostart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    }).then((r) => parseJsonOrThrow<Record<string, unknown>>(r)),
+
+  /**
+   * Searches a drive by name (v3.0.0).
+   *
+   * An empty query is refused with a 400 by both the route and the service, so this client never sends
+   * one: an empty query matching every file is a directory listing wearing a search's clothes.
+   */
+  search: (target: 'pc' | 'phone', query: string, path = '/', recursive = true, limit = 200) =>
+    fetch(
+      `/api/vfs/${target}/search?q=${encodeURIComponent(query)}&path=${encodeURIComponent(path)}` +
+        `&recursive=${recursive ? 1 : 0}&limit=${limit}`
+    ).then((r) => parseJsonOrThrow<Record<string, unknown>>(r)),
+
   updateEnvironment: (patch: Partial<EnvironmentSimulation>) =>
     fetch('/api/environment/update', {
       method: 'POST',

@@ -19,6 +19,7 @@ import com.chainit.android.R
 import com.chainit.android.net.BluetoothRfcommTransport
 import com.chainit.android.net.DiscoveredPcInfo
 import com.chainit.android.net.LocalLinkEndpoint
+import com.chainit.android.net.PcVfsClient
 import com.chainit.android.net.PhoneHttpAndWebDavServer
 import com.chainit.android.net.UdpSiblingDiscovery
 import com.chainit.android.ui.MainActivity
@@ -45,6 +46,30 @@ class SiblingDaemonService : Service() {
         /** Doze heartbeat: re-arms listeners and renews the wake lock while the phone is locked. */
         const val ACTION_HEARTBEAT = "com.chainit.android.action.SIBLING_HEARTBEAT"
         private const val HEARTBEAT_MINUTES = 9L
+
+        /**
+         * Sends a file another app handed to ChainIt straight to the PC, with no screen (v3.0.0).
+         *
+         * This is the answer to "no need to open apps in order to share files". Sharing used to mean:
+         * open ChainIt, open PC files, tap Send file here, pick a file, wait. Now any app's share sheet
+         * can name ChainIt and the file goes - the activity that receives the intent is invisible and
+         * finishes immediately, and the daemon does the work because it outlives the activity, the
+         * screen turning off and the user walking away.
+         */
+        const val ACTION_SHARE_SEND = "com.chainit.android.action.SHARE_SEND"
+        const val EXTRA_SHARE_URIS = "com.chainit.android.extra.SHARE_URIS"
+        const val EXTRA_SHARE_NAMES = "com.chainit.android.extra.SHARE_NAMES"
+        const val EXTRA_SHARE_DIR = "com.chainit.android.extra.SHARE_DIR"
+
+        /** Where a headless share lands when the sender did not say. */
+        const val SHARE_INBOX_DIR = "/ChainIt_Inbox"
+
+        @Volatile
+        private var shareInFlight: Int = 0
+
+        @Volatile
+        var lastShareSummary: String = ""
+            private set
 
         /**
          * True when Android is allowed to ignore battery optimisation for us. A phone that stays
@@ -363,6 +388,32 @@ class SiblingDaemonService : Service() {
             scheduleHeartbeat()
             return START_STICKY
         }
+        if (intent?.action == ACTION_SHARE_SEND) {
+            // Raised before any work so Android cannot stop a foreground service that has not yet
+            // announced itself, and so a share that takes two minutes is a share that is allowed to.
+            try {
+                if (!isForeground()) {
+                    ensureChannel()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(NOTIFICATION_ID, buildForegroundNotification("Sending to the PC…"), foregroundType())
+                    } else {
+                        startForeground(NOTIFICATION_ID, buildForegroundNotification("Sending to the PC…"))
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            selfCheck()
+            val uris = intent.getParcelableArrayListExtra<Uri>(EXTRA_SHARE_URIS) ?: arrayListOf()
+            val names = intent.getStringArrayListExtra(EXTRA_SHARE_NAMES) ?: arrayListOf()
+            val dir = intent.getStringExtra(EXTRA_SHARE_DIR) ?: SHARE_INBOX_DIR
+            if (uris.isEmpty()) {
+                lastShareSummary = "Nothing to send - the sharing app did not hand over a file."
+                return START_STICKY
+            }
+            startHeadlessShare(uris, names, dir)
+            scheduleHeartbeat()
+            return START_STICKY
+        }
         // Guarantee we are foregrounded even if onCreate's notification path was delayed.
         try {
             if (!isForeground()) {
@@ -442,6 +493,7 @@ class SiblingDaemonService : Service() {
         if (httpReady) parts.add("Z:\\ ready")
         if (isBluetoothListening()) parts.add("Bluetooth live")
         if (getDiscoveredPc() != null) parts.add("PC: " + (getDiscoveredPc()?.pcName ?: ""))
+        if (shareInFlight > 0) parts.add("sending $shareInFlight file(s)")
         if (activeHeartbeats > 0) parts.add("awake ${activeHeartbeats}x")
         if (parts.isEmpty()) parts.add("Waiting for Windows")
         return parts.joinToString(" • ")
@@ -466,6 +518,129 @@ class SiblingDaemonService : Service() {
                 setReferenceCounted(false)
                 acquire()
             }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Sends files another app shared to ChainIt straight to the PC, with no screen at all (v3.0.0).
+     *
+     * Everything about this is chosen so that "share" never means "open ChainIt":
+     *  - it runs here, in the daemon, because the activity that received the intent is invisible and
+     *    already finished by the time a large file is halfway over Bluetooth;
+     *  - progress goes to the ongoing notification rather than to a dialog, because the user is
+     *    probably back in the app they shared from and a modal would be an interruption they did not
+     *    ask for;
+     *  - each file is sent on its own and failures are reported per file. One unreadable URI must not
+     *    silently take the rest of the batch down with it;
+     *  - when there is no PC to send to, the notification says so in words. Dropping a share on the
+     *    floor without a trace is the one outcome that would make this feature untrustworthy.
+     */
+    private fun startHeadlessShare(uris: ArrayList<Uri>, names: ArrayList<String>, dir: String) {
+        shareInFlight = uris.size
+        val total = uris.size
+        Thread {
+            val target = runCatching { PcVfsClient.resolveTarget(this, null) }.getOrNull()
+            if (target == null || target.ip.isBlank()) {
+                shareInFlight = 0
+                lastShareSummary = "No PC to send to - nothing was sent."
+                notifyShare("No PC reachable", "ChainIt could not find the PC, so ${total} file(s) were not sent. Open ChainIt once to pair them.")
+                return@Thread
+            }
+
+            var sent = 0
+            var failed = 0
+            val failures = ArrayList<String>()
+
+            for (index in 0 until uris.size) {
+                val uri = uris[index]
+                val name = if (index < names.size && names[index].isNotBlank()) {
+                    names[index]
+                } else {
+                    "phone_share_${System.currentTimeMillis()}"
+                }
+
+                // The share grant belongs to the activity that is already gone; without a persistable
+                // grant the URI can be unreadable by the time this thread reaches it.
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+
+                notifyShare(
+                    "Sending ${index + 1} of $total to the PC",
+                    "$name \u2192 ${target.label}$dir"
+                )
+
+                var lastPostMs = 0L
+                val reply = runCatching {
+                    PcVfsClient.uploadUri(this, target, uri, name, dir) { bytes, of ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastPostMs > 400L) {
+                            lastPostMs = now
+                            val label = if (of > 0) {
+                                "$name \u2014 ${PcVfsClient.progressOf(bytes, of)}"
+                            } else {
+                                "$name \u2014 ${PcVfsClient.humanSize(bytes)}"
+                            }
+                            notifyShare("Sending ${index + 1} of $total to the PC", label)
+                        }
+                    }
+                }.getOrNull()
+
+                if (reply != null && reply.ok) {
+                    sent += 1
+                } else {
+                    failed += 1
+                    failures.add(name + ": " + (reply?.message ?: "the file could not be read"))
+                }
+                shareInFlight = uris.size - index - 1
+            }
+
+            val summary = when {
+                failed == 0 -> "Sent $sent file(s) to ${target.label}$dir"
+                sent == 0 -> "Could not send any of $total file(s) to the PC"
+                else -> "Sent $sent of $total file(s); $failed failed"
+            }
+            lastShareSummary = summary
+            notifyShare(
+                summary,
+                if (failures.isEmpty()) "In $dir on the PC" else failures.joinToString(" \u00B7 ").take(160)
+            )
+            shareInFlight = 0
+            runCatching { updateNotification() }
+        }.start()
+    }
+
+    /**
+     * Shows a headless share's progress on the ongoing notification.
+     *
+     * Falls back to the ordinary status line when this is not a foreground service yet: a notification
+     * posted by a background service on Android 8+ can be dropped, and losing progress text is fine
+     * while losing the send is not.
+     */
+    private fun notifyShare(title: String, detail: String) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val openIntent = Intent(this, MainActivity::class.java)
+            val pi = PendingIntent.getActivity(
+                this, 0, openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val n = Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(detail)
+                .setSmallIcon(R.drawable.ic_stat_chainit)
+                .setColor(0xFF10B981.toInt())
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .setShowWhen(false)
+                .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_PROGRESS)
+                .build()
+            nm.notify(NOTIFICATION_ID, n)
         } catch (_: Throwable) {
         }
     }

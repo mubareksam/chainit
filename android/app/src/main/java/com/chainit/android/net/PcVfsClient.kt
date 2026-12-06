@@ -86,7 +86,7 @@ object PcVfsClient {
     private const val PULL_CHUNK_BT = 256L * 1024
     private const val PULL_ATTEMPTS = 3
 
-    private const val USER_AGENT = "ChainIt-Android/2.0"
+    private const val USER_AGENT = "ChainIt-Android/3.0"
 
     enum class Transport(val label: String) {
         LAN("Wi-Fi"),
@@ -190,6 +190,106 @@ object PcVfsClient {
     ) {
         val ok: Boolean get() = problem == null
         val message: String get() = problem ?: describe(200, transport)
+    }
+
+    /**
+     * One search of the PC's drive (v3.0.0).
+     *
+     * `matched` can exceed `items.size` when the result cap was reached, and `truncated` says so. The
+     * two together are what let the phone show "showing 200 of 1,412 matches" instead of implying the
+     * list is complete - a search that silently stops early sends the user hunting for a file that is
+     * there, which is worse than a search that admits it gave up.
+     */
+    class SearchResult(
+        val query: String,
+        val root: String,
+        val recursive: Boolean,
+        val items: List<Item>,
+        val matched: Int,
+        val scanned: Long,
+        val foldersWalked: Int,
+        val truncated: Boolean,
+        val elapsedMs: Long,
+        val transport: Transport,
+        val problem: String?
+    ) {
+        val ok: Boolean get() = problem == null
+
+        /** One honest line for the header: what was found, out of what was looked at. */
+        val summary: String
+            get() {
+                if (problem != null) return problem
+                val where = if (recursive) "the whole tree under $root" else root
+                val shown = if (items.size == matched) {
+                    "$matched match${if (matched == 1) "" else "es"} in $where"
+                } else {
+                    "showing ${items.size} of $matched matches in $where"
+                }
+                val walked = if (recursive) " \u00B7 $foldersWalked folders" else ""
+                val gave = if (truncated) " \u00B7 stopped early" else ""
+                return "$shown$walked$gave \u00B7 ${elapsedMs}ms"
+            }
+    }
+
+    /**
+     * This PC's own power state, read from `/api/pc/status` (v3.0.0).
+     *
+     * The mirror image of the battery the phone has always reported: the PC could see the handset's
+     * charge, plug and temperature and judge whether a long session would survive, while the phone had
+     * no idea at all whether the PC it was talking to was a desktop on mains or a laptop at 9 %. The
+     * phone is the screen in your hand when the PC's lid is shut, so it is the one place that needs to
+     * say so.
+     *
+     * `known == false` is the honest gate, exactly as it is for the phone's own telemetry: a desktop
+     * has no battery, and a gauge drawn for hardware that is not there is a lie with a percentage on
+     * it. `note` is the PC's own sentence, so the phone shows what the PC meant rather than assembling
+     * a guess out of fields it might misread.
+     */
+    class PcStatus(
+        val pcName: String,
+        val version: String,
+        val known: Boolean,
+        val pct: Int,
+        val onAc: Boolean,
+        val charging: Boolean,
+        val saving: Boolean,
+        val formFactor: String,
+        val note: String,
+        val standbyArmed: Boolean,
+        val standbyWarm: Boolean,
+        val standbyEndpoint: String,
+        val standbyReason: String,
+        val activeTransport: String,
+        val uptimeSec: Long,
+        val transport: Transport,
+        val problem: String?
+    ) {
+        val ok: Boolean get() = problem == null
+
+        /** The battery line for the phone's UI, or the reason there is not one. */
+        val powerLine: String
+            get() {
+                if (problem != null) return problem
+                if (!known) return note.ifBlank { "this PC reports no battery" }
+                val base = "$pct%"
+                val plug = if (onAc) "on mains" else "on battery"
+                val extra = when {
+                    saving -> " \u00B7 battery saver on"
+                    charging -> " \u00B7 charging"
+                    else -> ""
+                }
+                return "$base $plug$extra"
+            }
+
+        /** One line about the PC's standby link, so the phone can say whether a switch would be free. */
+        val standbyLine: String
+            get() {
+                if (problem != null) return ""
+                if (!standbyArmed) {
+                    return if (standbyReason.isBlank()) "no Bluetooth standby" else standbyReason
+                }
+                return if (standbyWarm) "Bluetooth standby warm" else "Bluetooth standby arming"
+            }
     }
 
     /** One entry of the PC's shared-file history: what moved, which way, and where it landed. */
@@ -381,6 +481,126 @@ object PcVfsClient {
             Listing(dir, emptyList(), reply.transport, reply.rttMs,
                 "The PC answered but its listing could not be read (${t.javaClass.simpleName}).",
                 emptyList(), true)
+        }
+    }
+
+    /**
+     * Searches the PC's drive by name (v3.0.0).
+     *
+     * One folder by default, the whole tree with [recursive]. The read budget is the listing's, not a
+     * transfer's: a bounded walk answers in well under a second, and over RFCOMM a longer budget would
+     * hold the serialized stream that a transfer needs.
+     */
+    fun search(context: Context, target: Target, dir: String, query: String, recursive: Boolean): SearchResult {
+        val flags = if (recursive) "&recursive=1" else ""
+        val reply = request(
+            context, target, "GET",
+            "/api/vfs/pc/search?path=${enc(dir)}&q=${enc(query)}$flags",
+            null, null, LAN_READ_MS, BT_READ_MS, null, null, null
+        )
+        val empty = SearchResult(query, dir, recursive, emptyList(), 0, 0L, 0, false, 0L, reply.transport, null)
+        if (!reply.ok) {
+            return SearchResult(query, dir, recursive, emptyList(), 0, 0L, 0, false, 0L,
+                reply.transport, reply.message)
+        }
+        return try {
+            val json = JSONObject(reply.text)
+            val refused = json.optString("error", "")
+            if (refused.isNotBlank()) {
+                return SearchResult(
+                    query, json.optString("root", dir), recursive, emptyList(), 0, 0L, 0,
+                    json.optBoolean("truncated", false), json.optLong("elapsedMs", 0L),
+                    reply.transport, refused
+                )
+            }
+            val arr = json.optJSONArray("items") ?: JSONArray()
+            val out = ArrayList<Item>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(
+                    Item(
+                        name = o.optString("name", ""),
+                        path = o.optString("path", ""),
+                        isDirectory = o.optString("kind", "file") == "directory",
+                        sizeBytes = o.optLong("sizeBytes", 0L),
+                        modifiedMs = o.optLong("modifiedMs", 0L),
+                        mimeType = o.optString("mimeType", ""),
+                        ext = o.optString("ext", "")
+                    )
+                )
+            }
+            SearchResult(
+                query = query,
+                root = json.optString("root", dir),
+                recursive = json.optBoolean("recursive", recursive),
+                items = out,
+                matched = json.optInt("matched", out.size),
+                scanned = json.optLong("scanned", 0L),
+                foldersWalked = json.optInt("foldersWalked", 0),
+                truncated = json.optBoolean("truncated", false),
+                elapsedMs = json.optLong("elapsedMs", 0L),
+                transport = reply.transport,
+                problem = null
+            )
+        } catch (t: Throwable) {
+            SearchResult(query, dir, recursive, emptyList(), 0, 0L, 0, false, 0L, reply.transport,
+                "The PC answered but its search result could not be read (${t.javaClass.simpleName}).")
+        }
+    }
+
+    /**
+     * Reads this PC's own status, including its battery (v3.0.0).
+     *
+     * A PC too old to serve `/api/pc/status` answers 404, and that is reported as "this PC does not
+     * report its own battery" rather than as a broken link - the version probe already exists for
+     * capability, and inventing a percentage for an old PC is exactly the failure the phone's own
+     * telemetry rules were written to prevent.
+     */
+    fun pcStatus(context: Context, target: Target): PcStatus {
+        val reply = request(
+            context, target, "GET", "/api/pc/status",
+            null, null, LAN_READ_MS, BT_READ_MS, null, null, null
+        )
+        val blank = PcStatus("", "", false, 0, true, false, false, "unknown", "",
+            false, false, "", "", "", 0L, reply.transport, null)
+        if (!reply.ok) {
+            val why = if (reply.status == 404) {
+                "this PC does not report its own battery (ChainIt 3.0 or newer on the PC does)"
+            } else {
+                reply.message
+            }
+            return PcStatus("", "", false, 0, true, false, false, "unknown", "",
+                false, false, "", "", "", 0L, reply.transport, why)
+        }
+        return try {
+            val json = JSONObject(reply.text)
+            val power = json.optJSONObject("power") ?: JSONObject()
+            val standby = json.optJSONObject("standby") ?: JSONObject()
+            val known = power.optBoolean("known", false)
+            val note = json.optString("powerNote", "")
+            PcStatus(
+                pcName = json.optString("pcName", ""),
+                version = json.optString("version", ""),
+                known = known,
+                pct = if (known) power.optInt("pct", 0) else 0,
+                onAc = power.optBoolean("onAc", true),
+                charging = power.optBoolean("charging", false),
+                saving = power.optBoolean("saving", false),
+                formFactor = power.optString("formFactor", "unknown"),
+                note = note,
+                standbyArmed = standby.optBoolean("armed", false),
+                standbyWarm = standby.optBoolean("warm", false),
+                standbyEndpoint = standby.optString("endpoint", ""),
+                standbyReason = standby.optString("reason", ""),
+                activeTransport = json.optString("activeTransportId", ""),
+                uptimeSec = json.optLong("uptimeSec", 0L),
+                transport = reply.transport,
+                problem = null
+            )
+        } catch (t: Throwable) {
+            PcStatus("", "", false, 0, true, false, false, "unknown", "",
+                false, false, "", "", "", 0L, reply.transport,
+                "The PC answered but its status could not be read (${t.javaClass.simpleName}).")
         }
     }
 

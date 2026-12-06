@@ -123,6 +123,23 @@ export const DrivePane: React.FC<Props> = ({
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
   const [search, setSearch] = useState('');
+
+  /**
+   * Deep search (v3.0.0).
+   *
+   * The box above always filtered the folder that was open, because that is all `items` holds - so
+   * "where is that file" had no answer anywhere in the web UI. This walks the tree instead, through the
+   * same `/api/vfs/:target/search` contract the Windows File Manager and the phone use, and replaces the
+   * listing with the matches.
+   *
+   * `searchNote` carries the part that keeps the answer honest: how many entries were scanned, how many
+   * folders were walked, and whether the walk hit its cap. Without it, "no matches" and "no matches in
+   * the part I looked at" are the same sentence, and the second one means the file may well be there.
+   */
+  const [deepSearch, setDeepSearch] = useState(false);
+  const [searchResults, setSearchResults] = useState<VfsItem[] | null>(null);
+  const [searchNote, setSearchNote] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
   const [isDragOverPane, setIsDragOverPane] = useState(false);
   const [dragOverFolderPath, setDragOverFolderPath] = useState<string | null>(null);
 
@@ -181,9 +198,76 @@ export const DrivePane: React.FC<Props> = ({
     return () => window.removeEventListener('click', closeMenu);
   }, []);
 
-  const filteredItems = items.filter((i) =>
-    search.trim() ? i.name.toLowerCase().includes(search.trim().toLowerCase()) : true
+  /**
+   * Runs a search of the whole tree under this folder.
+   *
+   * An empty query is refused here rather than sent: the route answers 400 for one, and even if it
+   * did not, an empty query matching every file is a directory listing wearing a search's clothes.
+   */
+  const runDeepSearch = useCallback(
+    async (query: string) => {
+      const q = query.trim();
+      if (!q) {
+        setSearchNote('Type something to search for first.');
+        setSearchResults([]);
+        return;
+      }
+      setSearching(true);
+      setSearchNote(`Searching every folder under ${currentDir} for \u201C${q}\u201D\u2026`);
+      try {
+        const res = (await api.search(target, q, currentDir, true)) as {
+          items?: VfsItem[];
+          matched?: number;
+          scanned?: number;
+          foldersWalked?: number;
+          truncated?: boolean;
+          elapsedMs?: number;
+          error?: string;
+        };
+        if (res.error) {
+          setSearchResults([]);
+          setSearchNote(res.error);
+          return;
+        }
+        const found = res.items ?? [];
+        setSearchResults(found);
+        const matched = res.matched ?? found.length;
+        const parts = [
+          `${matched} match${matched === 1 ? '' : 'es'}`,
+          `${res.foldersWalked ?? 0} folders walked`,
+          `${res.scanned ?? 0} entries scanned`,
+          `${res.elapsedMs ?? 0} ms`,
+        ];
+        if (matched > found.length) parts.push(`showing the first ${found.length}`);
+        if (res.truncated) {
+          // Never buried: a truncated walk that reads as a complete one sends the user hunting for a
+          // file that is there.
+          parts.push('STOPPED AT THE SCAN CAP \u2014 there may be more matches deeper in');
+        }
+        setSearchNote(parts.join(' \u00B7 '));
+      } catch (err) {
+        setSearchResults([]);
+        setSearchNote(err instanceof Error ? err.message : 'The search failed.');
+      } finally {
+        setSearching(false);
+      }
+    },
+    [target, currentDir]
   );
+
+  // Leaving the folder leaves the search: results came from the whole tree, so carrying them into one
+  // folder would show a listing that silently omits most of what was found.
+  useEffect(() => {
+    setDeepSearch(false);
+    setSearchResults(null);
+    setSearchNote(null);
+  }, [currentDir, target]);
+
+  const filteredItems = deepSearch
+    ? (searchResults ?? [])
+    : items.filter((i) =>
+        search.trim() ? i.name.toLowerCase().includes(search.trim().toLowerCase()) : true
+      );
 
   /** Explorer-grade ordering (name / size / date / type, direction, folders first). */
   const shownItems = useMemo(() => sortItems(filteredItems, sort), [filteredItems, sort]);
@@ -249,6 +333,16 @@ export const DrivePane: React.FC<Props> = ({
         onFocusPane();
         const box = document.getElementById(`ci-search-${target}`) as HTMLInputElement | null;
         box?.focus();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        // v3.0.0: Ctrl+F searches every folder, which is what Find means everywhere else. Ctrl+E still
+        // focuses the box for filtering the open folder, so neither gesture was taken away.
+        e.preventDefault();
+        onFocusPane();
+        setDeepSearch(true);
+        setSearchNote(`Type a name, then press Enter to search every folder under ${currentDir}`);
+        const box = document.getElementById(`ci-search-${target}`) as HTMLInputElement | null;
+        box?.focus();
+        box?.select();
       } else if (e.key === 'Escape') {
         setCtxMenu(null);
         setSelectedPaths([]);
@@ -535,19 +629,113 @@ export const DrivePane: React.FC<Props> = ({
           })}
         </div>
 
-        {/* Search + View Toggle */}
-        <div className="relative w-32 sm:w-40">
-          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <input
-            id={`ci-search-${target}`}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter..."
-            className="ci-input pl-8 text-xs min-h-[34px] py-1.5"
-          />
+        {/* Search + View Toggle (v3.0.0: the box can now search every folder, not just this one) */}
+        <div className="flex items-center gap-1">
+          <div className={`relative ${deepSearch ? 'w-36 sm:w-52' : 'w-32 sm:w-40'}`}>
+            <Search
+              className={`w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 ${
+                deepSearch ? 'text-emerald-400' : 'text-slate-500'
+              }`}
+            />
+            <input
+              id={`ci-search-${target}`}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              // A deep search runs on Enter, not per keystroke: each one is a whole-tree walk, and over
+              // Bluetooth that walk shares the single serialized stream a transfer also needs.
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && deepSearch) {
+                  e.preventDefault();
+                  void runDeepSearch(search);
+                } else if (e.key === 'Escape') {
+                  if (deepSearch) {
+                    e.preventDefault();
+                    setDeepSearch(false);
+                    setSearchResults(null);
+                    setSearchNote(null);
+                    setSearch('');
+                  }
+                }
+              }}
+              placeholder={deepSearch ? 'Search all folders, Enter\u2026' : 'Filter...'}
+              title={
+                deepSearch
+                  ? 'Searches every folder under this one. Press Enter to run it, Esc to go back to filtering.'
+                  : 'Filters the open folder as you type. Use All folders to search the whole tree.'
+              }
+              className={`ci-input pl-8 text-xs min-h-[34px] py-1.5 ${
+                deepSearch ? 'border-emerald-500/50' : ''
+              }`}
+            />
+          </div>
+          {/* The scope has to be visible: the same box means two different things, and a mode the user
+              cannot see is a mode they will blame the results for. */}
+          <button
+            onClick={() => {
+              const next = !deepSearch;
+              setDeepSearch(next);
+              setSearchResults(null);
+              if (!next) {
+                setSearchNote(null);
+              } else {
+                setSearchNote(
+                  search.trim()
+                    ? `Press Enter to search every folder under ${currentDir} for \u201C${search.trim()}\u201D`
+                    : `Type a name, then press Enter to search every folder under ${currentDir}`
+                );
+                onFocusPane();
+              }
+            }}
+            className={`shrink-0 px-2 py-1.5 rounded-lg text-[10px] font-semibold border transition ${
+              deepSearch
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/50'
+                : 'text-slate-400 border-slate-800 hover:text-slate-200 hover:border-slate-700'
+            }`}
+            title={
+              deepSearch
+                ? 'Searching every folder under this one. Click to go back to filtering this folder.'
+                : 'Search every folder under this one instead of filtering the open folder.'
+            }
+          >
+            {deepSearch ? 'All folders' : 'This folder'}
+          </button>
         </div>
 
       </div>
+
+      {/* Search result bar (v3.0.0): the counts that make "no matches" and "I stopped looking"
+          different sentences. Shown whenever a deep search has run, including while it is still
+          running, so a slow walk over Bluetooth is visibly working rather than visibly hung. */}
+      {deepSearch && searchNote && (
+        <div
+          className={`flex items-center gap-2 px-3 py-1.5 border-b text-[11px] ${
+            searching
+              ? 'bg-cyan-950/30 border-cyan-800/50 text-cyan-200'
+              : searchNote.includes('STOPPED AT THE SCAN CAP')
+                ? 'bg-amber-950/30 border-amber-800/50 text-amber-200'
+                : 'bg-emerald-950/20 border-emerald-800/40 text-emerald-200'
+          }`}
+        >
+          <Search className="w-3.5 h-3.5 shrink-0" />
+          <span className="ci-mono truncate" title={searchNote}>
+            {searchNote}
+          </span>
+          {!searching && searchResults !== null && (
+            <button
+              onClick={() => {
+                setDeepSearch(false);
+                setSearchResults(null);
+                setSearchNote(null);
+                setSearch('');
+              }}
+              className="ml-auto shrink-0 text-[10px] font-semibold text-slate-400 hover:text-slate-100 transition"
+              title="Leave the search and go back to browsing this folder"
+            >
+              Clear search
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Volume chips - the PC is not only C: (v1.7.0) */}
       {!isPhone && drives.length > 0 && (
@@ -876,13 +1064,37 @@ export const DrivePane: React.FC<Props> = ({
             </button>
           </div>
         ) : shownItems.length === 0 ? (
+          // Three different facts, three different sentences. Collapsing a search miss into "this
+          // folder is empty" is not merely unhelpful: over a whole-tree walk it is wrong, and it hides
+          // the one number that says whether the walk finished or hit its cap.
           <div className="h-64 flex flex-col items-center justify-center gap-3 px-6 text-center">
             <span className="ci-logo-mark w-14 h-14 opacity-70">
-              <Folder className="w-6 h-6 text-[var(--ci-text-3)]" />
+              {deepSearch ? (
+                <Search className="w-6 h-6 text-[var(--ci-text-3)]" />
+              ) : (
+                <Folder className="w-6 h-6 text-[var(--ci-text-3)]" />
+              )}
             </span>
             <div>
-              <p className="ci-h2">This folder is empty</p>
-              <p className="ci-muted mt-1">Drag &amp; drop files here, or press Ctrl+V to paste from the other drive.</p>
+              <p className="ci-h2">
+                {deepSearch && search.trim()
+                  ? `Nothing under ${currentDir} is named like \u201C${search.trim()}\u201D`
+                  : deepSearch
+                    ? 'Search every folder under this one'
+                    : search.trim()
+                      ? `Nothing here matches \u201C${search.trim()}\u201D`
+                      : 'This folder is empty'}
+              </p>
+              <p className="ci-muted mt-1">
+                {deepSearch
+                  ? 'The PC matches a substring, so try fewer letters \u2014 and check the spelling.'
+                  : search.trim()
+                    ? 'Switch to \u201CAll folders\u201D to search every folder under this one.'
+                    : 'Drag & drop files here, or press Ctrl+V to paste from the other drive.'}
+              </p>
+              {deepSearch && searchNote && (
+                <p className="ci-mono text-[11px] text-slate-500 mt-2">{searchNote}</p>
+              )}
             </div>
           </div>
         ) : viewMode === 'list' ? (

@@ -971,9 +971,98 @@ struct GlobalState {
     bool everDiscoveredPhone = false;
     /** Human-readable reason the link is not serving files - shown in the hub window and the UI. */
     std::string phoneLinkProblem;
+
+    /* --------------------------------------------------------------------- *
+     *  v3.0.0 - a link that is already there
+     *
+     *  Bluetooth used to be armed only as a side-effect of Wi-Fi traffic: the endpoint was learned
+     *  from a UDP beacon or a Wi-Fi ping, and the periodic arm attempt lived inside the beacon
+     *  handler. Switching Wi-Fi off therefore removed the mechanism that kept Bluetooth alive, and
+     *  finding the phone again meant a paired-device sweep with a cold dial and tens of seconds of
+     *  backoff. These fields are the replacement: a standby link held open by its own loop, from an
+     *  endpoint that survives a restart.
+     * --------------------------------------------------------------------- */
+
+    /**
+     * An endpoint the user typed by hand, which outranks everything the engine worked out (v3.0.0).
+     * Pinning is a decision, not a suggestion - the same rule the engine already applies when deciding
+     * whether to promote a hotspot over a link somebody chose.
+     */
+    std::string pinnedBtEndpoint;
+    /** Hold an RFCOMM link open even while a faster transport carries the traffic. Persisted. */
+    bool btAlwaysArmed = true;
+    /** The handset the standby loop dials, remembered across restarts. Persisted. */
+    std::string standbyEndpoint;
+    /** Where that endpoint came from: pinned | persisted | learned | paired | none. */
+    std::string standbySource = "none";
+    bool standbyArmed = false;
+    /** True once a keep-alive was answered, so a takeover can be promised rather than hoped for. */
+    bool standbyWarm = false;
+    int64_t standbyLastReplyMs = 0;
+    uint64_t standbyKeepalives = 0;
+    uint64_t standbyReplies = 0;
+    uint64_t standbyDials = 0;
+    int standbyFailures = 0;
+    /** Takeovers, and how many of them needed a dial. A warm standby must keep the second at zero. */
+    uint64_t standbyFailovers = 0;
+    uint64_t standbyFailoverDials = 0;
+    /** Why the standby is not armed, in words. Never empty while standbyArmed is false. */
+    std::string standbyReason;
+
+    /**
+     * Consecutive unanswered probes per endpoint kind.
+     *
+     * Two of them retire an endpoint immediately instead of waiting for its TTL. The old behaviour
+     * kept naming a dead Wi-Fi link as the active transport for up to twelve seconds, and every
+     * request in that window timed out - which is the "waiting time" a failover is meant to remove.
+     * Two rather than one because a single dropped probe on a radio is ordinary.
+     */
+    std::map<std::string, int> probeFailures;
+
+    /**
+     * This PC's own power state, for the phone to show (v3.0.0).
+     *
+     * The mirror image of the phone's telemetry: the handset has always reported its charge, plug and
+     * temperature so the PC could judge whether a long session would survive, and the PC reported
+     * nothing at all. A desktop with no battery sets pcPowerKnown false and the phone says so, rather
+     * than drawing a gauge for hardware that is not there.
+     */
+    bool pcPowerKnown = false;
+    int pcPowerPct = 0;
+    bool pcPowerOnAc = true;
+    bool pcPowerCharging = false;
+    /** Battery saver engaged: transfers will be slower and may stall, which is worth saying. */
+    bool pcPowerSaving = false;
+    std::string pcFormFactor = "unknown";   // desktop | laptop | unknown
+    int64_t pcPowerReadMs = 0;
+
+    /**
+     * Start with Windows (v3.0.0): the choice, and what the registry actually says.
+     *
+     * Separate fields because a Run key that could not be written - group policy, a portable copy on
+     * a read-only volume - has to be reported as a failure rather than silently assumed. A toggle
+     * that lies is worse than no toggle, since the user stops checking it.
+     */
+    bool autostartEnabled = true;
+    bool autostartInstalled = false;
+    std::string autostartCommand;
+    std::string autostartProblem;
 };
 
 static GlobalState gState;
+
+/**
+ * True when this process was started by Windows at logon rather than by the user (v3.0.0).
+ *
+ * The Run key passes /startup, and the difference matters: a program that opens a 1380x860 window and
+ * takes focus every time anybody logs in is a program people uninstall. Started at logon, ChainIt goes
+ * to the tray, says once that it is there, and stays out of the way - which is what "always active"
+ * has to mean to be welcome.
+ */
+static bool gStartHidden = false;
+
+/** When this PC's power state was last read, so the snapshot does not call it on every poll. */
+static std::atomic<int64_t> gPcPowerReadAtMs{0};
 
 static std::atomic<uint64_t> gIntegrityChunksOk{0};
 static std::atomic<uint64_t> gIntegrityFailures{0};
@@ -2089,13 +2178,25 @@ static fs::path chainItAppDataDir() {
 static fs::path chainItSettingsFile() { return chainItAppDataDir() / L"settings.json"; }
 static fs::path chainItHistoryFile() { return chainItAppDataDir() / L"transfer-history.json"; }
 
+/**
+ * Writes the settings file (schema 3, v3.0.0).
+ *
+ * Schema 3 adds the two decisions that have to survive a restart: whether a standby link is held open
+ * at all, and which handset it is held open to. A remembered handset is what turns a cold start with
+ * Wi-Fi off into one warm dial instead of a sweep of every paired device - the single biggest reason
+ * the first Bluetooth link used to feel slow.
+ */
 static void persistSettings() {
     std::string js = "{\n";
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         js += "  \"allowOtherDrives\": " + std::string(gState.allowOtherDrives ? "true" : "false") + ",\n";
+        js += "  \"btAlwaysArmed\": " + std::string(gState.btAlwaysArmed ? "true" : "false") + ",\n";
+        js += "  \"pinnedBtEndpoint\": \"" + jsonEscape(gState.pinnedBtEndpoint) + "\",\n";
+        js += "  \"standbyEndpoint\": \"" + jsonEscape(gState.standbyEndpoint) + "\",\n";
+        js += "  \"autostartEnabled\": " + std::string(gState.autostartEnabled ? "true" : "false") + ",\n";
     }
-    js += "  \"schema\": 2\n}\n";
+    js += "  \"schema\": 3\n}\n";
     std::ofstream f(chainItSettingsFile(), std::ios::binary | std::ios::trunc);
     if (f.is_open()) { f << js; f.close(); }
 }
@@ -2104,10 +2205,34 @@ static void loadPersistedSettings() {
     std::ifstream f(chainItSettingsFile(), std::ios::binary);
     if (!f.is_open()) return;
     const std::string js((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (js.find("\"allowOtherDrives\"") == std::string::npos) return;
-    const bool allow = jsonExtractBool(js, "allowOtherDrives", true);
-    { std::lock_guard<std::mutex> lk(gState.mtx); gState.allowOtherDrives = allow; }
-    gAllowOtherDrives.store(allow);
+
+    // A schema-2 file has no standby fields; everything below then keeps its default, which is the
+    // armed-and-remembering behaviour a first run should have.
+    if (js.find("\"allowOtherDrives\"") != std::string::npos) {
+        const bool allow = jsonExtractBool(js, "allowOtherDrives", true);
+        { std::lock_guard<std::mutex> lk(gState.mtx); gState.allowOtherDrives = allow; }
+        gAllowOtherDrives.store(allow);
+    }
+    {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.btAlwaysArmed = jsonExtractBool(js, "btAlwaysArmed", true);
+        gState.autostartEnabled = jsonExtractBool(js, "autostartEnabled", true);
+        // A remembered endpoint is only trusted if it still parses: a hand-edited or truncated
+        // settings file must not leave the standby loop dialling garbage forever.
+        BTH_ADDR addr = 0;
+        ULONG port = 0;
+        const std::string remembered = jsonExtractString(js, "standbyEndpoint", "");
+        if (!remembered.empty() && parseBtEndpoint(remembered, &addr, &port) && addr != 0) {
+            gState.standbyEndpoint = remembered;
+            gState.standbySource = "persisted";
+        }
+        addr = 0; port = 0;
+        const std::string pinned = jsonExtractString(js, "pinnedBtEndpoint", "");
+        if (!pinned.empty() && parseBtEndpoint(pinned, &addr, &port) && addr != 0) {
+            gState.pinnedBtEndpoint = pinned;
+            gState.standbySource = "pinned";
+        }
+    }
 }
 
 /** Defined with the VFS path helpers below; the history needs it to store a volume-aware path. */
@@ -2333,6 +2458,147 @@ static std::string buildVfsItemJson(const fs::path& root, const fs::path& full) 
     return oss.str();
 }
 
+/**
+ * Entries one search may look at before it gives up and says so (v3.0.0).
+ *
+ * A whole-drive walk on a real volume is millions of entries and minutes of IO, with a client waiting
+ * on the socket - and over RFCOMM that socket is the same serialized stream a transfer would use. The
+ * cap makes the cost bounded and the answer honest: the reply carries `truncated:true` rather than
+ * pretending to have searched everything.
+ */
+static const uint64_t kSearchScanLimit = 20000;
+static const uint64_t kSearchDefaultLimit = 200;
+
+/**
+ * Finds entries whose name contains the query, in one folder or recursively (v3.0.0).
+ *
+ * The File Manager already had a type-ahead filter over the folder that was open and clickable column
+ * headers to sort by, and neither could answer "where is that file" - which is the question people
+ * actually ask a file manager. This is the shared shape of the answer on both sides of the link:
+ * substring match, case-insensitive, folders before files, and an explicit statement of how much was
+ * searched.
+ *
+ * Two rules are not negotiable:
+ *  - symlinks and reparse points are never walked as directories. A junction can point at an ancestor
+ *    (an infinite walk) or outside the root (an escape), and both have happened on real Windows trees;
+ *  - a folder that refuses to be read is counted as truncation and skipped, not thrown. One
+ *    unreadable folder must not fail a search of everything else.
+ */
+static std::string searchLocalJson(const fs::path& root,
+                                   const std::string& dirPath,
+                                   const std::string& query,
+                                   bool recursive,
+                                   uint64_t limit) {
+    const int64_t started = nowMs();
+    if (limit == 0 || limit > 1000) limit = kSearchDefaultLimit;
+
+    std::string needle = query;
+    // Trim: a query of spaces is an empty query, and an empty query matching everything is a directory
+    // listing wearing a search's clothes.
+    while (!needle.empty() && (needle.back() == ' ' || needle.back() == '\t')) needle.pop_back();
+    size_t lead = 0;
+    while (lead < needle.size() && (needle[lead] == ' ' || needle[lead] == '\t')) ++lead;
+    needle = needle.substr(lead);
+    std::transform(needle.begin(), needle.end(), needle.begin(), ::tolower);
+
+    std::ostringstream out;
+    out << "{\"query\":\"" << jsonEscape(query) << "\",\"recursive\":" << (recursive ? "true" : "false") << ",";
+
+    if (needle.empty()) {
+        out << "\"root\":\"" << jsonEscape(dirPath) << "\",\"items\":[],\"matched\":0,\"scanned\":0,"
+            << "\"foldersWalked\":0,\"truncated\":false,\"elapsedMs\":" << std::max<int64_t>(1, nowMs() - started)
+            << ",\"error\":\"A search needs something to look for.\"}";
+        return out.str();
+    }
+
+    fs::path full = resolveLocalSafe(root, dirPath);
+    std::error_code ec;
+    if (!fs::exists(full, ec) || !fs::is_directory(full, ec)) {
+        out << "\"root\":\"" << jsonEscape(dirPath) << "\",\"items\":[],\"matched\":0,\"scanned\":0,"
+            << "\"foldersWalked\":0,\"truncated\":false,\"elapsedMs\":" << std::max<int64_t>(1, nowMs() - started)
+            << ",\"error\":\"That folder is not there, so there was nothing to search.\"}";
+        return out.str();
+    }
+
+    struct Row {
+        bool isDir;
+        std::string nameLower;
+        std::string json;
+    };
+    std::vector<Row> rows;
+    uint64_t matched = 0;
+    uint64_t scanned = 0;
+    uint64_t foldersWalked = 0;
+    bool truncated = false;
+
+    // Breadth-first and iterative: a recursive walk over a deep tree can exhaust the stack, and
+    // breadth-first reports the matches nearest the starting folder first, which is what a person
+    // scrolling the results wants.
+    std::deque<fs::path> queue;
+    queue.push_back(full);
+
+    while (!queue.empty() && gRunning.load()) {
+        const fs::path dir = queue.front();
+        queue.pop_front();
+
+        bool opened = false;
+        fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+        if (!ec) opened = true;
+        if (!opened) {
+            // Unreadable folder: the search is incomplete and must not claim otherwise.
+            truncated = true;
+            continue;
+        }
+        foldersWalked += 1;
+
+        fs::directory_iterator endIt;
+        for (; it != endIt; it.increment(ec)) {
+            if (ec) { truncated = true; break; }
+            if (scanned >= kSearchScanLimit) { truncated = true; break; }
+
+            const std::string nm = it->path().filename().u8string();
+            if (nm.empty() || nm[0] == '.') continue;
+            // Never walk a link as a directory, and never report one: a junction out of the tree would
+            // put a path in the results that this drive cannot actually serve.
+            if (it->is_symlink(ec)) continue;
+
+            scanned += 1;
+            std::string low = nm;
+            std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+
+            const bool isDir = it->is_directory(ec);
+            if (low.find(needle) != std::string::npos) {
+                matched += 1;
+                if (rows.size() < limit) rows.push_back({isDir, low, buildVfsItemJson(root, it->path())});
+                else truncated = true;
+            }
+            if (isDir && recursive) queue.push_back(it->path());
+        }
+
+        if (scanned >= kSearchScanLimit) { truncated = true; break; }
+        if (rows.size() >= limit && truncated) break;
+    }
+
+    // Same ordering as every listing: folders first, then name.
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+        if (a.isDir != b.isDir) return a.isDir > b.isDir;
+        return a.nameLower < b.nameLower;
+    });
+
+    out << "\"root\":\"" << jsonEscape(toVirtualPosix(root, full)) << "\",\"items\":[";
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i > 0) out << ",";
+        out << rows[i].json;
+    }
+    out << "],\"matched\":" << matched
+        << ",\"scanned\":" << scanned
+        << ",\"foldersWalked\":" << foldersWalked
+        << ",\"truncated\":" << (truncated ? "true" : "false")
+        << ",\"elapsedMs\":" << std::max<int64_t>(1, nowMs() - started)
+        << "}";
+    return out.str();
+}
+
 static std::string listLocalDirJson(const fs::path& root, const std::string& dirPath) {
     fs::path full = resolveLocalSafe(root, dirPath);
     std::error_code ec;
@@ -2434,8 +2700,23 @@ static std::vector<std::string> getLocalLanIps() {
 static std::string pcVolumesJson();
 static std::string pcRootCaption();
 static std::string pcRootLetter();
+// v3.0.0: this PC's own power state and the Run key, both defined down with the other Win32 helpers
+// and declared here because the snapshot reports them.
+static void readPcPower();
+static void refreshAutostartState();
+static std::string btEndpointWithKnownChannel(const std::string& endpoint);
 
 static std::string buildStateSnapshotJson() {
+    // Refresh this PC's own power state at most every five seconds (v3.0.0). Done before the lock
+    // because readPcPower takes it, and rate-limited because the snapshot is built on every poll and
+    // every WebSocket push - a platform call per poll is a cost nobody asked for.
+    const int64_t nowTicks = nowMs();
+    const int64_t lastRead = gPcPowerReadAtMs.load();
+    if (nowTicks - lastRead > 5000) {
+        gPcPowerReadAtMs.store(nowTicks);
+        readPcPower();
+    }
+
     std::lock_guard<std::mutex> lk(gState.mtx);
 
     int64_t now = nowMs();
@@ -2511,6 +2792,7 @@ static std::string buildStateSnapshotJson() {
         return a.score > b.score;
     });
 
+    const std::string prevActive = gState.activeTransportId;
     gState.activeTransportId.clear();
     gState.activePhoneIp.clear();
     if (gState.selectionMode == "auto") {
@@ -2529,6 +2811,36 @@ static std::string buildStateSnapshotJson() {
                 break;
             }
         }
+    }
+
+    /* v3.0.0: account for the takeover.
+     *
+     * A warm standby hands over a channel that is already open, so the failover costs no dial and no
+     * wait. Anything else - the standby released, the radio asleep, the handset re-paired - has to
+     * dial, and that dial is precisely the seconds the standby exists to remove. Both are counted
+     * rather than assumed, so `failoverDials` staying at zero is evidence and not a claim.
+     *
+     * The parked channel is deliberately left alone here: a takeover is a change of which link carries
+     * traffic, not a request served. Consuming the standby's channel would leave its next keep-alive
+     * with nothing warm to reuse, putting a dial back into the one moment this exists to make dial-free.
+     */
+    if (!prevActive.empty() && prevActive != gState.activeTransportId &&
+        gState.activeTransportId == "bluetooth") {
+        gState.standbyFailovers += 1;
+        const bool tookOverWarm = (gState.btAlwaysArmed && gState.standbyWarm && gState.standbyArmed);
+        if (!tookOverWarm) gState.standbyFailoverDials += 1;
+        addLogLocked("BLUETOOTH",
+                     tookOverWarm ? "Bluetooth took over with no dial"
+                                  : "Bluetooth took over, but had to dial first",
+                     tookOverWarm
+                         ? ("The standby link was already warm (" + gState.standbyEndpoint +
+                            "), so the switch cost no discovery and no dial. Takeovers so far: " +
+                            std::to_string(gState.standbyFailovers) + ", dials needed: " +
+                            std::to_string(gState.standbyFailoverDials) + ".")
+                         : ("Nothing was holding the RFCOMM link open - " +
+                            (gState.standbyReason.empty() ? std::string("the standby is switched off or has not answered yet")
+                                                          : gState.standbyReason) +
+                            ". Enable the Bluetooth standby so the next switch costs nothing."));
     }
 
     ULARGE_INTEGER freeBytesAvail{}, totalNumberOfBytes{}, totalNumberOfFreeBytes{};
@@ -2698,7 +3010,46 @@ static std::string buildStateSnapshotJson() {
         if (i > 0) oss << ",";
         oss << "\"" << jsonEscape(lanIps[i]) << "\"";
     }
-    oss << "],\"linkProblem\":\"" << jsonEscape(gState.phoneLinkProblem) << "\",\"security\":{\"keyAuth\":\"required\",\"lockoutAfter\":5,\"lockoutWindowSec\":60,\"lockoutCooldownSec\":30,\"integrity\":\"sha256 per chunk + whole file\",\"chunkBytes\":" << transferChunkBytesFor(gState.activePhoneIp) << ",\"parallelWorkers\":" << (isBtEndpoint(gState.activePhoneIp) ? 1 : kTransferWorkersLan) << ",\"chunksVerified\":" << gIntegrityChunksOk.load() << ",\"integrityFailures\":" << gIntegrityFailures.load() << "},\"transferProgress\":" << progressJson() << ",\"serverPort\":" << HTTP_PORT << "}";
+    oss << "],\"linkProblem\":\"" << jsonEscape(gState.phoneLinkProblem) << "\",\"security\":{\"keyAuth\":\"required\",\"lockoutAfter\":5,\"lockoutWindowSec\":60,\"lockoutCooldownSec\":30,\"integrity\":\"sha256 per chunk + whole file\",\"chunkBytes\":" << transferChunkBytesFor(gState.activePhoneIp) << ",\"parallelWorkers\":" << (isBtEndpoint(gState.activePhoneIp) ? 1 : kTransferWorkersLan) << ",\"chunksVerified\":" << gIntegrityChunksOk.load() << ",\"integrityFailures\":" << gIntegrityFailures.load() << "},\"transferProgress\":" << progressJson()
+        // v3.0.0: the link held open on purpose, this PC's own power state, and whether ChainIt starts
+        // with Windows. `failoverDials` is the field that makes "no waiting time" checkable rather than
+        // aspirational: a warm standby must keep it at zero.
+        << ",\"btAlwaysArmed\":" << (gState.btAlwaysArmed ? "true" : "false")
+        << ",\"standby\":{"
+        << "\"armed\":" << (gState.standbyArmed ? "true" : "false")
+        << ",\"transportId\":" << (gState.standbyArmed ? "\"bluetooth\"" : "null")
+        << ",\"endpoint\":\"" << jsonEscape(btEndpointWithKnownChannel(gState.standbyEndpoint.empty() ? gState.pinnedBtEndpoint : gState.standbyEndpoint)) << "\""
+        << ",\"source\":\"" << jsonEscape(gState.standbySource) << "\""
+        << ",\"warm\":" << (gState.standbyWarm ? "true" : "false")
+        << ",\"keepalives\":" << gState.standbyKeepalives
+        << ",\"keepaliveReplies\":" << gState.standbyReplies
+        << ",\"ageMs\":" << (gState.standbyLastReplyMs > 0 ? (nowMs() - gState.standbyLastReplyMs) : -1)
+        << ",\"consecutiveFailures\":" << gState.standbyFailures
+        << ",\"dials\":" << gState.standbyDials
+        << ",\"failovers\":" << gState.standbyFailovers
+        << ",\"failoverDials\":" << gState.standbyFailoverDials
+        << ",\"reason\":\"" << jsonEscape(gState.standbyReason) << "\""
+        << "}"
+        // A desktop with no battery reports known:false, and the phone says "this PC reports no battery"
+        // instead of drawing a gauge for hardware that is not there.
+        << ",\"pcPower\":{"
+        << "\"known\":" << (gState.pcPowerKnown ? "true" : "false")
+        << ",\"pct\":" << gState.pcPowerPct
+        << ",\"onAc\":" << (gState.pcPowerOnAc ? "true" : "false")
+        << ",\"charging\":" << (gState.pcPowerCharging ? "true" : "false")
+        << ",\"saving\":" << (gState.pcPowerSaving ? "true" : "false")
+        << ",\"formFactor\":\"" << jsonEscape(gState.pcFormFactor) << "\""
+        << ",\"ageMs\":" << (gState.pcPowerReadMs > 0 ? (nowMs() - gState.pcPowerReadMs) : -1)
+        << "}"
+        // `enabled` is the choice and `installed` is what the registry says. Separate fields, because a
+        // key that could not be written has to be reported as a failure rather than silently assumed.
+        << ",\"autostart\":{"
+        << "\"enabled\":" << (gState.autostartEnabled ? "true" : "false")
+        << ",\"installed\":" << (gState.autostartInstalled ? "true" : "false")
+        << ",\"command\":\"" << jsonEscape(gState.autostartCommand) << "\""
+        << ",\"problem\":\"" << jsonEscape(gState.autostartProblem) << "\""
+        << "}"
+        << ",\"serverPort\":" << HTTP_PORT << "}";
     return oss.str();
 }
 
@@ -2810,6 +3161,9 @@ static bool probePhoneIp(const std::string& ip, const std::string& kindHint, int
         std::lock_guard<std::mutex> lk(gState.mtx);
         newlyConnected = !gState.realPhoneConnected;
         gState.phoneEndpoints[kind] = {ip, kind, rep.rttMs, nowMs()};
+        // An answer clears the unanswered-probe count (v3.0.0), so one hiccup never accumulates into a
+        // retirement across two otherwise-healthy probes.
+        gState.probeFailures.erase(kind);
         gState.peerDeviceName = jsonExtractString(rep.body, "deviceName", "Android Sibling");
         gState.peerModel = jsonExtractString(rep.body, "model", "Android");
         gState.peerAndroidVersion = jsonExtractString(rep.body, "androidVersion", "Android");
@@ -2835,6 +3189,34 @@ static bool probePhoneIp(const std::string& ip, const std::string& kindHint, int
         mountZDriveAsync();
     }
     return true;
+}
+
+/**
+ * Retires an endpoint that has stopped answering (v3.0.0).
+ *
+ * The snapshot used to drop an endpoint only when `now - lastOkMs` passed its TTL - twelve seconds for
+ * an IP link. A failed probe just returned false and left the stale entry in place, so for up to twelve
+ * seconds the engine kept naming a dead Wi-Fi link as the active transport and every request in that
+ * window timed out. That was the "waiting time" a failover is supposed to remove.
+ *
+ * Two unanswered probes retire it at once. Two rather than one because a single dropped probe on a
+ * radio is ordinary, and retiring on one would throw the user onto a 45x slower link every time a
+ * packet went missing.
+ */
+static void noteProbeFailure(const std::string& kind, const std::string& endpoint) {
+    std::lock_guard<std::mutex> lk(gState.mtx);
+    const int fails = ++gState.probeFailures[kind];
+    if (fails < 2) return;
+
+    auto it = gState.phoneEndpoints.find(kind);
+    // Only retire the endpoint that actually failed: a newer one may have been registered meanwhile.
+    if (it == gState.phoneEndpoints.end() || it->second.ip != endpoint) return;
+
+    gState.phoneEndpoints.erase(it);
+    gState.probeFailures.erase(kind);
+    addLogLocked("TRANSPORT", "Link retired after two unanswered probes: " + kind,
+                 endpoint + " stopped answering, so it is dropped now rather than being offered for another few seconds. " +
+                             "Every request in that window used to time out, which is what made a Wi-Fi drop feel like a long wait instead of a switch.");
 }
 
 // --- Background UDP Discovery Thread ---
@@ -2951,7 +3333,7 @@ static void discoveryLoop() {
             }
         }
         for (const auto& p : known) {
-            probePhoneIp(p.first, p.second);
+            if (!probePhoneIp(p.first, p.second)) noteProbeFailure(p.second, p.first);
         }
 
         tick++;
@@ -3157,6 +3539,210 @@ static void bluetoothDiscoveryLoop() {
 
         tick++;
         std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+    }
+}
+
+/* ------------------------------------------------------------------------- *
+ *  The standby link (v3.0.0)
+ *
+ *  Bluetooth used to be armed only as a side-effect of Wi-Fi traffic. The endpoint was learned from a
+ *  UDP beacon or a Wi-Fi ping, and the periodic "arm the native link" attempt lived *inside* the
+ *  beacon handler - so switching Wi-Fi off removed the very mechanism that kept Bluetooth alive, and
+ *  finding the phone again meant a paired-device sweep with a cold dial and up to 30 s of backoff.
+ *  That is the whole of "when the Wi-Fi goes off the connectivity does not stay there".
+ *
+ *  This loop is the replacement. Nothing in it reads a beacon, so it keeps running with Wi-Fi off,
+ *  with the phone in a pocket, and with the two devices on different networks entirely.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Fills in the RFCOMM channel for an endpoint that does not name one.
+ *
+ * A user pins "bt://AA:BB:CC:DD:EE:FF" because that is the address Windows shows them; nobody knows
+ * the channel off by heart. But an endpoint reported without one implies an SDP lookup on every dial,
+ * and after the first success that lookup is not going to happen - the channel is cached. So the
+ * standby reports the endpoint it will actually dial, which is also what lets the UI show a concrete
+ * address next to the word "warm".
+ */
+static std::string btEndpointWithKnownChannel(const std::string& endpoint) {
+    BTH_ADDR addr = 0;
+    ULONG port = 0;
+    if (endpoint.empty() || !parseBtEndpoint(endpoint, &addr, &port)) return endpoint;
+    if (port != 0) return endpoint;
+    const ULONG cached = btCachedChannel(addr);
+    if (cached == 0) return endpoint;
+    return "bt://" + btAddrToString(addr) + ":" + std::to_string(cached);
+}
+
+/**
+ * Resolves the endpoint the standby loop should dial, and says where it came from.
+ *
+ * The source matters as much as the address: "armed from a remembered handset" and "armed after a
+ * sweep of every paired device" are the same state at completely different cost, and a UI that cannot
+ * tell them apart cannot explain why the first link after a restart was slow.
+ */
+static std::pair<std::string, std::string> btStandbyResolve() {
+    {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        if (!gState.pinnedBtEndpoint.empty()) {
+            return {btEndpointWithKnownChannel(gState.pinnedBtEndpoint), "pinned"};
+        }
+        if (!gState.standbyEndpoint.empty()) {
+            return {btEndpointWithKnownChannel(gState.standbyEndpoint), "persisted"};
+        }
+    }
+
+    const std::string learned = btLearnedEndpoint();
+    if (!learned.empty()) return {btEndpointWithKnownChannel(learned), "learned"};
+
+    // The Bluetooth stack's own cache, read with LUP_CONTAINERS: no inquiry scan, no user prompt.
+    std::vector<std::string> paired;
+    {
+        std::lock_guard<std::mutex> lk(gBtPairedMtx);
+        paired = gBtPairedDevices;
+    }
+    if (paired.empty()) paired = enumeratePairedBluetoothDevices();
+    if (!paired.empty()) return {btEndpointWithKnownChannel(paired.front()), "paired"};
+
+    return {"", "none"};
+}
+
+/** Milliseconds between standby keep-alives. */
+static const int kStandbyKeepaliveMs = 4000;
+
+/**
+ * Holds one RFCOMM link open, whatever transport is carrying traffic.
+ *
+ * The keep-alive is a real request - `probePhoneIp` against `/chainit/ping` - not a socket option, so
+ * it proves the far end is awake and it does three other jobs on the way: it re-registers the
+ * Bluetooth endpoint (keeping it inside its TTL), it folds in the phone's battery telemetry, and it
+ * learns the handset's own channel. That last one is why the phone's battery now stays live over
+ * Bluetooth alone; "no battery on BT" was never a telemetry bug, it was "no link on BT".
+ *
+ * A parked channel is reused when one is warm, so holding a link open for an hour costs one dial and
+ * not nine hundred. When the far end does not answer, the channel is dropped and the next attempt
+ * re-dials after 1/2/4/8 s - never the 30 s a *forgotten* device gets, because a handset that
+ * answered four seconds ago is not a stranger.
+ */
+static void btStandbyLoop() {
+    // Let the radio settle and the discovery loop take its first pass before competing with it.
+    for (int i = 0; i < 24 && gRunning.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    int64_t nextTryAtMs = 0;
+    bool wasWarm = false;
+
+    while (gRunning.load()) {
+        bool armedWanted;
+        {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            armedWanted = gState.btAlwaysArmed;
+        }
+
+        auto refuse = [&](const std::string& why) {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.standbyArmed = false;
+            gState.standbyWarm = false;
+            gState.standbyReason = why;
+            gState.standbySource = "none";
+        };
+
+        if (!armedWanted) {
+            refuse("the Bluetooth standby is switched off, so taking over from Wi-Fi needs a fresh discovery and dial");
+            if (wasWarm) { wasWarm = false; btPoolReset(); }
+            for (int i = 0; i < 20 && gRunning.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+
+        if (!gBtRadioPresent.load()) {
+            refuse("this PC has no usable Bluetooth radio");
+            for (int i = 0; i < 40 && gRunning.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+
+        const std::pair<std::string, std::string> want = btStandbyResolve();
+        if (want.first.empty()) {
+            refuse("no handset is pinned, remembered, learned or paired, so there is nothing to keep warm");
+            for (int i = 0; i < 60 && gRunning.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+
+        const int64_t nowTicks = static_cast<int64_t>(::GetTickCount64());
+        if (nowTicks < nextTryAtMs) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            continue;
+        }
+
+        // A warm endpoint needs one connect; a cold one needs SDP and an ACL page inside the same
+        // budget, and a budget too small for that does not make the dial quicker - it makes it fail.
+        BTH_ADDR addr = 0;
+        ULONG port = 0;
+        parseBtEndpoint(want.first, &addr, &port);
+        const bool warmKnown = (port != 0) || (btCachedChannel(addr) != 0);
+        const int budget = warmKnown ? 2500 : btProbeBudgetMs(want.first);
+
+        const uint64_t redialsBefore = gBtRedials.load();
+        const bool ok = probePhoneIp(want.first, "bluetooth", budget);
+        const uint64_t redials = gBtRedials.load() - redialsBefore;
+
+        if (ok) {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.standbyArmed = true;
+            gState.standbyWarm = true;
+            gState.standbyReason.clear();
+            gState.standbySource = want.second;
+            gState.standbyKeepalives += 1;
+            gState.standbyReplies += 1;
+            gState.standbyDials += redials;
+            gState.standbyFailures = 0;
+            gState.standbyLastReplyMs = nowMs();
+            // Remember the handset that answered, with the channel it answered on. This is what makes
+            // the next cold start warm: one direct dial instead of SDP or a sweep.
+            if (gState.standbyEndpoint != want.first && want.second != "pinned") {
+                gState.standbyEndpoint = want.first;
+            }
+            if (!wasWarm) {
+                wasWarm = true;
+                addLogLocked("BLUETOOTH", "Bluetooth standby link warm -> " + want.first,
+                             "Held open alongside " + (gState.activeTransportId.empty() ? std::string("no active transport") : gState.activeTransportId) +
+                                 ". A Wi-Fi drop now takes over with no discovery and no dial. Resolved from the " + want.second + " source; " +
+                                 std::to_string(gState.standbyDials) + " dial(s) so far for " +
+                                 std::to_string(gState.standbyKeepalives) + " keep-alive(s).");
+            }
+        } else {
+            const int failures = ++gState.standbyFailures;
+            gState.standbyArmed = true;      // still trying: armed is about intent, warm is about proof
+            gState.standbyWarm = false;
+            gState.standbySource = want.second;
+            gState.standbyKeepalives += 1;
+            gState.standbyDials += redials;
+            std::string why = btLastDialError();
+            if (why.empty()) why = "the phone did not answer a keep-alive";
+            gState.standbyReason = why + " (attempt " + std::to_string(failures) + ")";
+            if (wasWarm) {
+                wasWarm = false;
+                addLogLocked("BLUETOOTH", "Bluetooth standby link went cold",
+                             gState.standbyReason + ". Re-dialling on a 1/2/4/8 s backoff - not the 30 s a forgotten device gets, because this handset was answering moments ago.");
+            }
+            // Drop the parked channels: an idle socket to a handset that stopped answering is not
+            // reusable, and handing one to a transfer would cost that transfer its first attempt.
+            btPoolReset();
+        }
+        // Written outside the lock: persistSettings takes gState.mtx itself.
+        if (ok) persistSettings();
+
+        // 1/2/4/8 s, capped. A handset that walks out of range and back should be found in seconds.
+        int backoffMs = kStandbyKeepaliveMs;
+        if (!ok) {
+            const int n = gState.standbyFailures;
+            backoffMs = 1000 * (1 << std::min(std::max(n - 1, 0), 3));
+            if (backoffMs > 8000) backoffMs = 8000;
+        }
+        {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            nextTryAtMs = static_cast<int64_t>(::GetTickCount64()) + backoffMs;
+        }
+
+        for (int i = 0; i < 5 && gRunning.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }
 
@@ -4265,12 +4851,12 @@ static ShortcutResult createDesktopShortcut() {
 // Tray icon handle (declared early so the updater can drop the icon before it exits).
 static NOTIFYICONDATAW gNid{};
 
-static const char* const kChainItAppVersion = "2.0.0";
+static const char* const kChainItAppVersion = "3.0.0";
 /** Increases with every release (mirrors the APK versionCode). Published on the
  *  File Manager window as the "ChainItBuild" property so that a newly launched
  *  build can tell a *current* resident instance from an *older* one - and take
  *  over from the older one instead of politely handing the user back to it. */
-static const int kChainItBuildNumber = 12;
+static const int kChainItBuildNumber = 13;
 
 static std::vector<std::wstring> updateUrlCandidates() {
     std::vector<std::wstring> urls;
@@ -4296,6 +4882,149 @@ static std::wstring currentExePath() {
     DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH * 2 - 1);
     if (n == 0 || n >= MAX_PATH * 2 - 1) return L"";
     return std::wstring(buf, n);
+}
+
+/* ------------------------------------------------------------------------- *
+ *  This PC's own power state (v3.0.0)
+ *
+ *  The phone has always reported its charge, plug and temperature so the PC could judge whether a long
+ *  session would survive the night, and the PC reported nothing at all - GetSystemPowerStatus appeared
+ *  nowhere in the tree. A desktop on mains answers "always"; a laptop at 9 % does not, and the phone is
+ *  the screen in your hand when the PC's lid is shut, so it is the one place that needs to say so.
+ * ------------------------------------------------------------------------- */
+static void readPcPower() {
+    SYSTEM_POWER_STATUS sps{};
+    const bool ok = (::GetSystemPowerStatus(&sps) != FALSE);
+
+    std::lock_guard<std::mutex> lk(gState.mtx);
+    gState.pcPowerReadMs = nowMs();
+
+    if (!ok) {
+        // The call itself failed: nothing is known, and nothing is invented.
+        gState.pcPowerKnown = false;
+        gState.pcFormFactor = "unknown";
+        return;
+    }
+
+    // 128 in BatteryFlag means "no system battery" - a desktop. 255 means the platform will not say.
+    const bool noBattery = (sps.BatteryFlag == 128);
+    const bool unknownFlag = (sps.BatteryFlag == 255);
+    gState.pcFormFactor = noBattery ? "desktop" : (unknownFlag ? "unknown" : "laptop");
+
+    // A percentage of 255 is "unknown", not 255 %. Gating on it is what keeps a desktop from being
+    // drawn as a laptop with a full battery.
+    const bool pctKnown = (sps.BatteryLifePercent != 255);
+    gState.pcPowerKnown = pctKnown && !unknownFlag;
+    gState.pcPowerPct = pctKnown ? static_cast<int>(sps.BatteryLifePercent) : 0;
+
+    // ACLineStatus: 0 offline (on battery), 1 online (mains), 255 unknown.
+    gState.pcPowerOnAc = (sps.ACLineStatus == 1) || noBattery;
+    // BatteryFlag bit 3 is "charging".
+    gState.pcPowerCharging = pctKnown && ((sps.BatteryFlag & 8) != 0);
+    // SystemStatusFlag 1 is battery saver engaged: transfers will be slower and may stall, which is
+    // worth telling the phone rather than letting it look like a broken link.
+    gState.pcPowerSaving = (sps.SystemStatusFlag == 1);
+}
+
+/* ------------------------------------------------------------------------- *
+ *  Starting with Windows (v3.0.0)
+ *
+ *  HKCU\...\Run, not the Startup folder: the folder needs a shortcut written into a path a roaming
+ *  profile may not have, and the Run key is per-user, needs no elevation, and is what Settings shows.
+ *
+ *  `enabled` (the choice) and `installed` (what the key says) are tracked separately, because a key
+ *  that could not be written - group policy, a portable copy on a read-only volume - has to be
+ *  reported as a failure rather than silently assumed. A toggle that lies is worse than no toggle,
+ *  since the user stops checking it.
+ * ------------------------------------------------------------------------- */
+/** Defined with the UI's UTF-8 helpers below; the Run key's contents are wide and the state is UTF-8. */
+static std::string uiWideToUtf8(const std::wstring& in);
+
+static const wchar_t* const kRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* const kRunValueName = L"ChainIt";
+
+/** Reads the Run key. Returns the command line, or "" when the value is absent. */
+static std::wstring autostartCommandRead(bool* present) {
+    if (present) *present = false;
+    HKEY hk = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_READ, &hk) != ERROR_SUCCESS) return L"";
+    wchar_t buf[MAX_PATH * 2] = {};
+    DWORD cb = sizeof(buf) - sizeof(wchar_t);
+    DWORD type = 0;
+    const LONG rc = ::RegQueryValueExW(hk, kRunValueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &cb);
+    ::RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return L"";
+    if (present) *present = true;
+    return std::wstring(buf, cb / sizeof(wchar_t) > 0 ? (cb / sizeof(wchar_t)) : 0);
+}
+
+/** The command line ChainIt installs: quoted, with /startup so it comes up in the tray. */
+static std::wstring autostartDesiredCommand() {
+    const std::wstring exe = currentExePath();
+    if (exe.empty()) return L"";
+    return L"\"" + exe + L"\" /startup";
+}
+
+/**
+ * Writes or removes the Run key to match the choice, then re-reads it.
+ *
+ * Re-reading is not ceremony: the write can be redirected or refused by policy without returning a
+ * failure this code can see, and only the key's own contents say what will actually happen at the next
+ * logon.
+ */
+static void refreshAutostartState() {
+    bool want;
+    {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        want = gState.autostartEnabled;
+    }
+
+    std::string problem;
+    const std::wstring desired = autostartDesiredCommand();
+    if (desired.empty()) problem = "could not determine this program's own path, so the Run key cannot name it";
+
+    HKEY hk = nullptr;
+    LONG rc = ::RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                                KEY_READ | KEY_WRITE, nullptr, &hk, nullptr);
+    if (rc != ERROR_SUCCESS && problem.empty()) {
+        problem = "the Run key could not be opened (Windows error " + std::to_string(rc) +
+                  ") - group policy or a read-only profile";
+    }
+
+    if (rc == ERROR_SUCCESS) {
+        if (want) {
+            const LONG wr = ::RegSetValueExW(hk, kRunValueName, 0, REG_SZ,
+                                             reinterpret_cast<const BYTE*>(desired.c_str()),
+                                             static_cast<DWORD>((desired.size() + 1) * sizeof(wchar_t)));
+            if (wr != ERROR_SUCCESS && problem.empty()) {
+                problem = "the Run key could not be written (Windows error " + std::to_string(wr) + ")";
+            }
+        } else {
+            // Deleting an absent value is not an error worth reporting.
+            ::RegDeleteValueW(hk, kRunValueName);
+        }
+        ::RegCloseKey(hk);
+    }
+
+    bool present = false;
+    const std::wstring actual = autostartCommandRead(&present);
+    const std::string actualUtf8 = uiWideToUtf8(actual);
+
+    {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        gState.autostartInstalled = present;
+        gState.autostartCommand = actualUtf8;
+        if (problem.empty()) {
+            if (want && !present) {
+                problem = "ChainIt is set to start with Windows, but no Run key was found - it will not start on its own";
+            } else if (!want && present) {
+                problem = "ChainIt is set not to start with Windows, but a Run key is still present: " + actualUtf8;
+            } else if (want && present && actualUtf8 != uiWideToUtf8(desired)) {
+                problem = "the Run key points somewhere else: " + actualUtf8;
+            }
+        }
+        gState.autostartProblem = problem;
+    }
 }
 
 static std::wstring chainItTempDir() {
@@ -5245,6 +5974,185 @@ static void handleHttpClient(SOCKET client) {
         return;
     }
 
+    // --- v3.0.0: this PC's power, starting with Windows, and the standby link ---
+
+    /**
+     * This PC's own power state, for the phone to show.
+     *
+     * The mirror image of /chainit/ping's battery fields: the handset has always reported its charge,
+     * plug and temperature so the PC could judge whether a long session would survive, and the PC
+     * reported nothing at all. Read fresh on every call rather than served from the snapshot, because
+     * the phone asks exactly when it is about to start a long transfer.
+     */
+    if (urlPath == "/api/pc/status" && method == "GET") {
+        readPcPower();
+        std::ostringstream js;
+        char compName[256] = {};
+        DWORD compLen = sizeof(compName);
+        GetComputerNameA(compName, &compLen);
+        js << "{\"ok\":true,\"pcName\":\"" << jsonEscape(std::string(compName)) << "\","
+           << "\"version\":\"" << kChainItAppVersion << "\",\"build\":" << kChainItBuildNumber << ","
+           << "\"runtime\":\"windows-native\",\"channel\":\"stable\",";
+        {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            js << "\"power\":{"
+               << "\"known\":" << (gState.pcPowerKnown ? "true" : "false")
+               << ",\"pct\":" << gState.pcPowerPct
+               << ",\"onAc\":" << (gState.pcPowerOnAc ? "true" : "false")
+               << ",\"charging\":" << (gState.pcPowerCharging ? "true" : "false")
+               << ",\"saving\":" << (gState.pcPowerSaving ? "true" : "false")
+               << ",\"formFactor\":\"" << jsonEscape(gState.pcFormFactor) << "\""
+               << ",\"ageMs\":" << (gState.pcPowerReadMs > 0 ? (nowMs() - gState.pcPowerReadMs) : -1)
+               << "},";
+            // One sentence the phone can show verbatim, so it never has to assemble a gauge out of
+            // fields it might misread - and so "no battery" is said in words rather than as a 0 %.
+            std::string note;
+            if (!gState.pcPowerKnown) {
+                note = (gState.pcFormFactor == "desktop")
+                           ? "this PC has no battery - it runs on mains"
+                           : "this PC did not report a battery level";
+            } else {
+                note = std::to_string(gState.pcPowerPct) + std::string("% ") +
+                       (gState.pcPowerOnAc ? "on mains" : "on battery");
+                if (gState.pcPowerCharging) note += ", charging";
+                if (gState.pcPowerSaving) note += ", battery saver is on so transfers may be slower";
+            }
+            js << "\"powerNote\":\"" << jsonEscape(note) << "\",";
+            js << "\"standby\":{\"armed\":" << (gState.standbyArmed ? "true" : "false")
+               << ",\"warm\":" << (gState.standbyWarm ? "true" : "false")
+               << ",\"endpoint\":\"" << jsonEscape(gState.standbyEndpoint) << "\""
+               << ",\"source\":\"" << jsonEscape(gState.standbySource) << "\""
+               << ",\"reason\":\"" << jsonEscape(gState.standbyReason) << "\"},";
+            js << "\"activeTransportId\":\"" << jsonEscape(gState.activeTransportId) << "\",";
+            js << "\"siblingEnabled\":" << (gState.siblingEnabled ? "true" : "false");
+        }
+        js << ",\"uptimeSec\":" << (static_cast<int64_t>(::GetTickCount64()) / 1000) << "}";
+        sendJsonStr(client, 200, js.str());
+        closesocket(client);
+        return;
+    }
+
+    /**
+     * Whether ChainIt starts with Windows.
+     *
+     * GET re-reads the Run key rather than reporting the cached choice, because the key can be changed
+     * by anything - a cleanup tool, group policy, the user in Task Manager's Startup tab - and a toggle
+     * that disagrees with the registry while claiming otherwise is how "it did not start" gets reported
+     * as a ChainIt bug.
+     */
+    if (urlPath == "/api/app/autostart" && (method == "GET" || method == "POST")) {
+        if (method == "POST") {
+            if (body.find("\"enabled\"") == std::string::npos) {
+                sendJsonStr(client, 400, "{\"error\":\"\\\"enabled\\\" must be true or false\"}");
+                closesocket(client);
+                return;
+            }
+            const bool want = jsonExtractBool(body, "enabled", true);
+            {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                gState.autostartEnabled = want;
+            }
+            persistSettings();
+            addLogLocked("SIBLING", want ? "ChainIt will start with Windows" : "ChainIt will not start with Windows",
+                         want ? "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\ChainIt will run \"<exe>\" /startup, which comes up in the tray without taking focus."
+                              : "The Run key is removed. ChainIt still runs when you start it yourself.");
+        }
+        refreshAutostartState();
+
+        std::ostringstream js;
+        {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            js << "{\"ok\":true,\"enabled\":" << (gState.autostartEnabled ? "true" : "false")
+               << ",\"installed\":" << (gState.autostartInstalled ? "true" : "false")
+               << ",\"command\":\"" << jsonEscape(gState.autostartCommand) << "\""
+               << ",\"problem\":\"" << jsonEscape(gState.autostartProblem) << "\""
+               << ",\"supported\":true,\"runtime\":\"windows-native\"}";
+        }
+        sendJsonStr(client, 200, js.str());
+        closesocket(client);
+        return;
+    }
+
+    /**
+     * Switches the Bluetooth standby on or off, or forgets the remembered handset.
+     *
+     * The reply states the cost of the choice rather than just acknowledging it, because "off" is not a
+     * neutral setting: it is the difference between a Wi-Fi drop being a takeover with no dial and a
+     * Wi-Fi drop being a discovery, a dial and several seconds of nothing.
+     */
+    if (urlPath == "/api/settings/bluetooth-standby" && method == "POST") {
+        if (jsonExtractBool(body, "forget", false)) {
+            std::string forgot;
+            {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                forgot = gState.standbyEndpoint;
+                gState.standbyEndpoint.clear();
+                gState.standbyWarm = false;
+                gState.standbyFailures = 0;
+                if (gState.pinnedBtEndpoint.empty()) gState.standbySource = "none";
+            }
+            btPoolReset();
+            persistSettings();
+            if (!forgot.empty()) {
+                addLogLocked("BLUETOOTH", "Forgot the remembered handset " + forgot,
+                             "The standby loop resolves its endpoint from the paired-device cache again. Nothing was unpaired - Windows still knows the handset, ChainIt just stopped assuming which one to dial.");
+            }
+            const std::pair<std::string, std::string> next = btStandbyResolve();
+            std::ostringstream js;
+            js << "{\"ok\":true,\"forgot\":\"" << jsonEscape(forgot) << "\","
+               << "\"resolvesTo\":{\"endpoint\":\"" << jsonEscape(next.first) << "\",\"source\":\"" << jsonEscape(next.second) << "\"},"
+               << "\"message\":\"" << jsonEscape(forgot.empty()
+                                                    ? std::string("No handset was remembered, so there was nothing to forget.")
+                                                    : ("Forgot " + forgot + ". The standby loop will dial " +
+                                                       (next.first.empty() ? std::string("nothing") : next.first) +
+                                                       " next, resolved from the " + next.second + " source."))
+               << "\"}";
+            sendJsonStr(client, 200, js.str());
+            closesocket(client);
+            return;
+        }
+
+        if (body.find("\"armed\"") == std::string::npos) {
+            sendJsonStr(client, 400,
+                        "{\"error\":\"\\\"armed\\\" must be true or false\","
+                        "\"hint\":\"true holds the RFCOMM link open alongside the active transport; false releases it.\"}");
+            closesocket(client);
+            return;
+        }
+        const bool want = jsonExtractBool(body, "armed", true);
+        {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            gState.btAlwaysArmed = want;
+            if (!want) {
+                // A link nobody is holding open must not keep reporting itself warm.
+                gState.standbyArmed = false;
+                gState.standbyWarm = false;
+            }
+        }
+        if (!want) btPoolReset();
+        persistSettings();
+        addLogLocked("BLUETOOTH", want ? "Bluetooth standby armed" : "Bluetooth standby released",
+                     want ? "The RFCOMM link is now held open alongside whatever transport is carrying traffic, so a Wi-Fi drop is a takeover with no dial and no wait."
+                          : "Nothing is holding the RFCOMM link open now. When Wi-Fi drops, ChainIt has to discover the handset and dial it before files move again - seconds, not nothing.");
+
+        std::ostringstream js;
+        {
+            std::lock_guard<std::mutex> lk(gState.mtx);
+            js << "{\"ok\":true,\"btAlwaysArmed\":" << (gState.btAlwaysArmed ? "true" : "false")
+               << ",\"standby\":{\"armed\":" << (gState.standbyArmed ? "true" : "false")
+               << ",\"warm\":" << (gState.standbyWarm ? "true" : "false")
+               << ",\"endpoint\":\"" << jsonEscape(gState.standbyEndpoint) << "\""
+               << ",\"source\":\"" << jsonEscape(gState.standbySource) << "\""
+               << ",\"reason\":\"" << jsonEscape(gState.standbyReason) << "\"},"
+               << "\"message\":\"" << jsonEscape(want ? "Bluetooth standby armed; the loop will report it warm once a keep-alive is answered."
+                                                      : ("Bluetooth standby released: " + (gState.standbyReason.empty() ? std::string("nothing is holding the link open") : gState.standbyReason)))
+               << "\"}";
+        }
+        sendJsonStr(client, 200, js.str());
+        closesocket(client);
+        return;
+    }
+
     // Reveal a PC path in Explorer. The phone asks for this after a save so the user can see where a
     // file actually landed; a path that is not there is reported instead of opening a stray window.
     if (urlPath == "/api/pc/reveal" && method == "POST") {
@@ -5352,9 +6260,18 @@ static void handleHttpClient(SOCKET client) {
         }
 
         if (isBt) {
-            std::lock_guard<std::mutex> lk(gState.mtx);
-            addLogLocked("BLUETOOTH", "Manual Bluetooth link pinned -> " + ip,
-                         "Native AF_BTH RFCOMM session verified against UUID " + kChainItPhoneUuidStr + "; Z:\\ is now served over Bluetooth.");
+            {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                // A pin outranks everything the engine worked out, and survives a restart: this is the
+                // handset the standby loop keeps warm, so the link is already open the next time
+                // Wi-Fi goes away.
+                gState.pinnedBtEndpoint = ip;
+                gState.standbySource = "pinned";
+                addLogLocked("BLUETOOTH", "Manual Bluetooth link pinned -> " + ip,
+                             "Native AF_BTH RFCOMM session verified against UUID " + kChainItPhoneUuidStr + "; Z:\\ is now served over Bluetooth. " +
+                                 "The standby loop will keep this handset warm across restarts, so a Wi-Fi drop takes over with no dial.");
+            }
+            persistSettings();
         }
         sendJsonStr(client, 200, buildStateSnapshotJson());
         closesocket(client);
@@ -5693,7 +6610,8 @@ static void handleHttpClient(SOCKET client) {
                 const std::string btWhy = btLastDialError();
                 if (!btWhy.empty() && btLastErrorAgeMs() < 120000) cause += "  \u00B7  last Bluetooth dial: " + btWhy;
             }
-            if (action != "list" || method != "GET") {
+            const bool readOnly = (method == "GET") && (action == "list" || action == "search");
+            if (!readOnly) {
                 sendJsonStr(client, 503, "{\"error\":\"" + jsonEscape(cause) +
                                          "\",\"phoneReachable\":false,\"simulated\":false}");
                 closesocket(client);
@@ -5702,10 +6620,24 @@ static void handleHttpClient(SOCKET client) {
             const std::string p = getQueryParam(queryStr, "path", "/");
             const std::string notice = "Offline scratch folder on this PC (" +
                                        gState.fallbackPhoneRoot.u8string() + "), not your phone. " + cause;
-            sendJsonStr(client, 200,
-                        jsonWithExtraFields(listLocalDirJson(gState.fallbackPhoneRoot, p),
-                                            "\"simulated\":true,\"phoneReachable\":false,\"notice\":\"" +
-                                                jsonEscape(notice) + "\""));
+            const std::string extra = "\"simulated\":true,\"phoneReachable\":false,\"notice\":\"" +
+                                      jsonEscape(notice) + "\"";
+            if (action == "search") {
+                const std::string q = getQueryParam(queryStr, "q", "");
+                const std::string recRaw = getQueryParam(queryStr, "recursive", "0");
+                if (q.empty()) {
+                    sendJsonStr(client, 400, "{\"error\":\"A search needs something to look for.\"}");
+                    closesocket(client);
+                    return;
+                }
+                sendJsonStr(client, 200,
+                            jsonWithExtraFields(searchLocalJson(gState.fallbackPhoneRoot, p, q,
+                                                                recRaw == "1" || recRaw == "true", 0),
+                                                extra));
+                closesocket(client);
+                return;
+            }
+            sendJsonStr(client, 200, jsonWithExtraFields(listLocalDirJson(gState.fallbackPhoneRoot, p), extra));
             closesocket(client);
             return;
         }
@@ -5717,6 +6649,33 @@ static void handleHttpClient(SOCKET client) {
         if (action == "list" && method == "GET") {
             std::string p = getQueryParam(queryStr, "path", "/");
             sendJsonStr(client, 200, listLocalDirJson(root, p));
+            closesocket(client);
+            return;
+        }
+
+        // v3.0.0: find a file by name, in one folder or down the whole tree. The phone's half of this
+        // is proxied above to /chainit/search, so one contract serves both drives.
+        if (action == "search" && method == "GET") {
+            const std::string p = getQueryParam(queryStr, "path", "/");
+            const std::string q = getQueryParam(queryStr, "q", "");
+            const std::string recRaw = getQueryParam(queryStr, "recursive", "0");
+            const bool recursive = (recRaw == "1" || recRaw == "true");
+            const std::string limRaw = getQueryParam(queryStr, "limit", "");
+            uint64_t limit = 0;
+            if (!limRaw.empty()) {
+                const long long parsed = std::strtoll(limRaw.c_str(), nullptr, 10);
+                if (parsed > 0) limit = static_cast<uint64_t>(parsed);
+            }
+            if (q.empty()) {
+                // A 400 rather than a listing of everything: an empty query is not a search that
+                // happens to match every file, it is a request that did not say what it wanted.
+                sendJsonStr(client, 400,
+                            "{\"error\":\"A search needs something to look for.\","
+                            "\"hint\":\"Pass q=<text>. An empty query is a directory listing, not a search.\"}");
+                closesocket(client);
+                return;
+            }
+            sendJsonStr(client, 200, searchLocalJson(root, p, q, recursive, limit));
             closesocket(client);
             return;
         }
@@ -6355,6 +7314,18 @@ struct UiList {
     std::wstring error;
     RECT rc{};        // full pane area (header strip + rows)
     RECT listRc{};    // rows area only
+
+    /**
+     * Deep search (v3.0.0).
+     *
+     * The type-ahead `filter` above matches only the folder that is open, because that is all
+     * `allItems` holds. This walks the tree instead, on the PC's own filesystem or over the phone's
+     * /chainit/search, and replaces the listing with the matches. `searchNote` carries the honest
+     * part: how many entries were scanned, how many folders were walked, and whether the walk hit its
+     * cap - because "no matches" and "no matches in the part I looked at" are different answers.
+     */
+    bool deepSearch = false;
+    std::wstring searchNote;
 };
 
 struct ListPayload {
@@ -6362,6 +7333,10 @@ struct ListPayload {
     std::wstring dir;
     std::vector<UiItem> items;
     std::wstring error;
+    /** Set by a deep search: the scan/folder/truncation counts, for the pane footer (v3.0.0). */
+    std::wstring note;
+    /** True when this payload is a search result rather than a listing, so the filter is not reapplied. */
+    bool searched = false;
 };
 
 static HWND gMainHwnd = nullptr;
@@ -6639,6 +7614,37 @@ static int gLinkHover = -1;
 static bool gDualPane = true;
 
 
+/**
+ * Builds the footer line for a deep search (v3.0.0).
+ *
+ * The counts are the whole point. A search result on its own cannot tell "nothing is named that" from
+ * "I stopped looking", and on a real volume those differ by orders of magnitude - the second one means
+ * the file may well be there. So the note always says what was scanned, how many folders were walked
+ * and whether the walk hit its cap, in the same shape on both the PC and the phone.
+ */
+static std::wstring uiSearchNote(const std::string& js,
+                                 const std::wstring& dir,
+                                 const std::wstring& query,
+                                 bool recursive) {
+    const long long matched = jsonExtractInt(js, "matched", 0);
+    const long long scanned = jsonExtractInt(js, "scanned", 0);
+    const long long walked = jsonExtractInt(js, "foldersWalked", 0);
+    const long long elapsed = jsonExtractInt(js, "elapsedMs", 0);
+    const bool truncated = jsonExtractBool(js, "truncated", false);
+
+    std::wstring note = L"\u201C" + query + L"\u201D  \u00B7  ";
+    note += std::to_wstring(matched) + L" match" + (matched == 1 ? L"" : L"es");
+    if (recursive) note += L"  \u00B7  " + std::to_wstring(walked) + L" folder" + (walked == 1 ? L"" : L"s") + L" walked";
+    note += L"  \u00B7  " + std::to_wstring(scanned) + L" entries scanned";
+    note += L"  \u00B7  " + std::to_wstring(elapsed) + L" ms";
+    if (truncated) {
+        // Never buried: a truncated walk that reads as a complete one sends the user hunting.
+        note += L"  \u00B7  STOPPED AT THE SCAN CAP - there may be more matches deeper in";
+    }
+    (void)dir;
+    return note;
+}
+
 static void uiLoadPaneAsync(int pane, const std::wstring& dir) {
     UiList& l = gPane[pane];
     l.loading = true;
@@ -6646,11 +7652,70 @@ static void uiLoadPaneAsync(int pane, const std::wstring& dir) {
     l.dir = dir;
     if (gMainHwnd) InvalidateRect(gMainHwnd, nullptr, FALSE);
 
-    std::thread([pane, dir]() {
+    // v3.0.0: a deep search replaces the listing rather than filtering it, so the query and the
+    // recursive scope are captured here - the worker thread must not read gPane after the UI has
+    // moved on, and the note it produces describes exactly this query, not whatever is typed later.
+    std::wstring query;
+    bool recursive = false;
+    if (gPane[pane].deepSearch) {
+        query = gPane[pane].filter;
+        recursive = true;
+    }
+
+    std::thread([pane, dir, query, recursive]() {
         ListPayload* pay = new ListPayload();
         pay->pane = pane;
         pay->dir = dir;
         try {
+            if (!query.empty()) {
+                // --- deep search ---------------------------------------------------------------
+                pay->searched = true;
+                if (pane == PANE_PC) {
+                    fs::path root;
+                    { std::lock_guard<std::mutex> lk(gState.mtx); root = gState.pcRoot; }
+                    const std::string js = searchLocalJson(root, uiWideToUtf8(dir), uiWideToUtf8(query),
+                                                           recursive, 0);
+                    pay->items = parseVfsListing(js);
+                    const std::string err = jsonExtractString(js, "error", "");
+                    if (!err.empty()) pay->error = uiUtf8ToWide(err);
+                    pay->note = uiSearchNote(js, dir, query, recursive);
+                } else {
+                    const std::string ip = uiCurrentPhoneIp();
+                    if (ip.empty()) {
+                        pay->error = L"No phone linked yet, so there is nothing to search.";
+                    } else {
+                        const std::string url = "/chainit/search?path=" + urlEncode(uiWideToUtf8(dir)) +
+                                                "&q=" + urlEncode(uiWideToUtf8(query)) +
+                                                (recursive ? "&recursive=1" : "");
+                        // A whole-tree walk on a handset is slower than one listing, so it gets the
+                        // listing's budget and not the four seconds a probe uses.
+                        HttpReply rep = httpRequestToPhone(ip, PHONE_VFS_PORT, "GET", url, "", {}, 60000);
+                        if (rep.status == 200) {
+                            pay->items = parseVfsListing(rep.body);
+                            pay->note = uiSearchNote(rep.body, dir, query, recursive);
+                        } else if (rep.status == 404) {
+                            pay->error = uiUtf8ToWide(jsonExtractString(rep.body, "error",
+                                                                        "The phone could not search that folder."));
+                        } else if (rep.status == 401 || rep.status == 403 || rep.status == 429) {
+                            pay->error = uiUtf8ToWide(jsonExtractString(rep.body, "error", "The phone refused this request."));
+                        } else if (rep.status == 400) {
+                            // An older phone with no /chainit/search answers 400 to an unknown action
+                            // rather than 404; either way the honest line is "this phone cannot search".
+                            pay->error = L"This phone does not answer /chainit/search. Update ChainIt on the "
+                                         L"phone to 3.0 or newer to search its folders from here.";
+                        } else if (rep.status > 0) {
+                            pay->error = L"The phone answered HTTP " + std::to_wstring(rep.status) + L".";
+                        } else {
+                            const std::string why = isBtEndpoint(ip) ? btLastDialError() : std::string();
+                            pay->error = (!why.empty() && btLastErrorAgeMs() < 120000)
+                                ? (L"The Bluetooth RFCOMM link did not answer: " + uiUtf8ToWide(why))
+                                : L"The phone did not answer, so the search could not run.";
+                        }
+                    }
+                }
+                if (gMainHwnd) PostMessageW(gMainHwnd, WM_UI_LISTDONE, 0, reinterpret_cast<LPARAM>(pay));
+                return;
+            }
             if (pane == PANE_PC) {
                 if (dir == kPcThisPc) {
                     // No listing call at all: the volumes come straight from the drive APIs.
@@ -6750,10 +7815,45 @@ static void uiApplyListPayload(ListPayload* pay) {
     l.loading = false;
     l.dir = pay->dir;
     l.error = pay->error;
+    l.searchNote = pay->note;
     l.allItems.swap(pay->items);
-    uiApplyFilter(l);
+    if (pay->searched) {
+        // The results already come from the server ordered folders-first and case-insensitively, and
+        // they came from folders that are not the one on screen - reapplying the type-ahead filter
+        // would silently drop matches whose name contains the query only in a part the filter is not
+        // looking at. Sort and selection still happen; filtering does not.
+        l.items = l.allItems;
+        uiSortList(l);
+        l.selected.assign(l.items.size(), 0);
+        l.focused = l.items.empty() ? -1 : 0;
+        l.anchor = l.focused;
+        l.hover = -1;
+        l.scroll = 0;
+        if (l.focused >= 0) l.selected[l.focused] = 1;
+    } else {
+        uiApplyFilter(l);
+    }
     delete pay;
     if (gMainHwnd) InvalidateRect(gMainHwnd, nullptr, FALSE);
+}
+
+/**
+ * Runs a deep search of the pane's current folder (v3.0.0).
+ *
+ * Refuses rather than searching for nothing: an empty query would return the whole tree, which reads
+ * as "every file on the PC matched" and is the one result that cannot be distinguished from a bug.
+ */
+static void uiRunDeepSearch(int pane) {
+    UiList& l = gPane[pane];
+    if (l.filter.empty()) {
+        l.searchNote = L"Type what you are looking for first, then press Enter.";
+        uiToast(L"Type a name to search for, then press Enter.", 4000);
+        if (gMainHwnd) InvalidateRect(gMainHwnd, nullptr, FALSE);
+        return;
+    }
+    l.deepSearch = true;
+    l.searchNote = L"Searching every folder under " + l.dir + L" for \u201C" + l.filter + L"\u201D\u2026";
+    uiLoadPaneAsync(pane, l.dir);
 }
 
 static void uiReload(int pane) { uiLoadPaneAsync(pane, gPane[pane].dir); }
@@ -6762,6 +7862,10 @@ static void uiReloadBoth() { uiReload(PANE_PC); uiReload(PANE_PHONE); }
 static void uiNavigate(int pane, const std::wstring& dir) {
     gActivePane = pane;
     gPane[pane].filter.clear();   // a stale filter must never make a new folder look empty
+    // Opening a folder is leaving the search: the results came from the whole tree, so carrying the
+    // query into one folder would show a listing that silently omits most of what was found.
+    gPane[pane].deepSearch = false;
+    gPane[pane].searchNote.clear();
     uiLoadPaneAsync(pane, dir.empty() ? std::wstring(L"/") : dir);
 }
 
@@ -7443,7 +8547,7 @@ struct UiLayout {
     RECT toolbar{};
     RECT status{};
     std::vector<ToolBtn> tools;
-    RECT linkBtns[8]{};
+    RECT linkBtns[10]{};
     int linkBtnCount = 0;
     // Recent tab (v1.7.0): the row area plus its two actions.
     RECT recentList{};
@@ -7454,14 +8558,21 @@ struct UiLayout {
     bool hasProgress = false;
 };
 
+// Positional: kToolLabels[i] is the text drawn for kToolIds[i]. The two arrays must stay the same
+// length and in the same order - a label appended at the end while its id is inserted in the middle
+// renames every button after the insertion point.
 static const wchar_t* kToolLabels[] = {
-    L"Up", L"Drives", L"Refresh", L"New folder", L"Cut", L"Copy", L"Paste", L"Rename", L"Delete",
+    L"Up", L"Drives",
+    // v3.0.0: id 14. The type-ahead already matched names inside the open folder; this walks the tree
+    // instead, so "where is that file" has an answer on Windows as well as on the phone.
+    L"Search all folders",
+    L"Refresh", L"New folder", L"Cut", L"Copy", L"Paste", L"Rename", L"Delete",
     L"Send to phone", L"Save to PC", L"PC", L"Phone", L"Split view",
 };
-// Ids, not positions: 13 is the v1.7.0 volume chooser, drawn next to Up but keeping every existing id
-// stable so the enable rules and the uiRunTool cases do not move.
-static const int kToolIds[] = {0, 13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-static const int kToolCount = 14;
+// Ids, not positions: 13 is the v1.7.0 volume chooser and 14 the v3.0.0 deep search, both drawn next
+// to Up but keeping every existing id stable so the enable rules and the uiRunTool cases do not move.
+static const int kToolIds[] = {0, 13, 14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+static const int kToolCount = 15;
 
 static UiLayout uiComputeLayout(HWND hwnd) {
     UiLayout L;
@@ -7490,8 +8601,13 @@ static UiLayout uiComputeLayout(HWND hwnd) {
         ToolBtn b;
         b.id = kToolIds[i];
         b.label = kToolLabels[i];
-        if (i == 4 || i == 9 || i == 11) { bx += 10; }   // group gaps
+        if (i == 5 || i == 10 || i == 12) { bx += 10; }   // group gaps
         int w = uiTextW(dc, b.label, gFontUi) + 24;
+        // A button that does not fit is not added at all. It used to be laid out past the right edge,
+        // which leaves a region that is painted off-screen but still hit-tested on a narrow window -
+        // a click on nothing that does something. Dropping it is the same rule the Link tab's action
+        // column already follows.
+        if (bx + w > L.cx - 12) break;
         b.rc = RECT{bx, by, bx + w, by + 28};
         bx += w + 6;
         L.tools.push_back(b);
@@ -7514,7 +8630,7 @@ static UiLayout uiComputeLayout(HWND hwnd) {
             const int bw = 232, bh = 30;
             const int xx = L.cx - bw - 24;
             int yy = top + 20;
-            for (int i = 0; i < 8 && yy + bh <= bot - 8; ++i) {
+            for (int i = 0; i < 10 && yy + bh <= bot - 8; ++i) {
                 L.linkBtns[L.linkBtnCount++] = RECT{xx, yy, xx + bw, yy + bh};
                 yy += bh + 8;
             }
@@ -7625,6 +8741,27 @@ struct UiLinkInfo {
     std::wstring pcRootLetter;
     int volumeCount = 0;
     size_t recentCount = 0;
+
+    // v3.0.0 - the standby link, this PC's own power, and whether ChainIt starts with Windows.
+    // `standbyWanted` is the user's choice and `standbyArmed`/`standbyWarm` are the evidence: a link
+    // can be wanted and still not be there (radio asleep, handset unpaired), and saying "on" in that
+    // case would be the same lie as an 88 % battery.
+    bool standbyWanted = false;
+    bool standbyArmed = false;
+    bool standbyWarm = false;
+    std::wstring standbyEndpoint, standbySource, standbyReason;
+    uint64_t standbyKeepalives = 0, standbyReplies = 0, standbyDials = 0;
+    uint64_t standbyFailures = 0, standbyFailovers = 0, standbyFailoverDials = 0;
+    int64_t standbyAgeMs = -1;
+
+    bool pcPowerKnown = false;
+    int pcPowerPct = 0;
+    bool pcPowerOnAc = true, pcPowerCharging = false, pcPowerSaving = false;
+    std::wstring pcFormFactor;
+    int64_t pcPowerAgeMs = -1;
+
+    bool autostartWanted = false, autostartInstalled = false;
+    std::wstring autostartCommand, autostartProblem;
 };
 
 static UiLinkInfo uiLinkInfo() {
@@ -7653,6 +8790,34 @@ static UiLinkInfo uiLinkInfo() {
         s.batteryTransport = uiUtf8ToWide(gState.phoneTelemetryTransport);
         s.batteryAgeMs = (gState.phoneSeenMs > 0) ? (nowMs() - gState.phoneSeenMs) : 0;
         s.screenLocked = gState.phoneScreenLocked;
+
+        s.standbyWanted = gState.btAlwaysArmed;
+        s.standbyArmed = gState.standbyArmed;
+        s.standbyWarm = gState.standbyWarm;
+        s.standbyEndpoint = uiUtf8ToWide(btEndpointWithKnownChannel(
+            gState.standbyEndpoint.empty() ? gState.pinnedBtEndpoint : gState.standbyEndpoint));
+        s.standbySource = uiUtf8ToWide(gState.standbySource);
+        s.standbyReason = uiUtf8ToWide(gState.standbyReason);
+        s.standbyKeepalives = gState.standbyKeepalives;
+        s.standbyReplies = gState.standbyReplies;
+        s.standbyDials = gState.standbyDials;
+        s.standbyFailures = gState.standbyFailures;
+        s.standbyFailovers = gState.standbyFailovers;
+        s.standbyFailoverDials = gState.standbyFailoverDials;
+        s.standbyAgeMs = (gState.standbyLastReplyMs > 0) ? (nowMs() - gState.standbyLastReplyMs) : -1;
+
+        s.pcPowerKnown = gState.pcPowerKnown;
+        s.pcPowerPct = gState.pcPowerPct;
+        s.pcPowerOnAc = gState.pcPowerOnAc;
+        s.pcPowerCharging = gState.pcPowerCharging;
+        s.pcPowerSaving = gState.pcPowerSaving;
+        s.pcFormFactor = uiUtf8ToWide(gState.pcFormFactor);
+        s.pcPowerAgeMs = (gState.pcPowerReadMs > 0) ? (nowMs() - gState.pcPowerReadMs) : -1;
+
+        s.autostartWanted = gState.autostartEnabled;
+        s.autostartInstalled = gState.autostartInstalled;
+        s.autostartCommand = uiUtf8ToWide(gState.autostartCommand);
+        s.autostartProblem = uiUtf8ToWide(gState.autostartProblem);
         s.allowOtherDrives = gState.allowOtherDrives;
         s.pcRootLetter = uiUtf8ToWide(pcRootLetter());
         s.recentCount = gState.transfers.size();
@@ -7692,6 +8857,10 @@ static const wchar_t* kLinkBtnLabels[] = {
     L"Copy pairing key",
     // Index 7 is drawn from live state (see uiPaintLinkTab): it names the drive-reach switch.
     L"Other drives",
+    // v3.0.0 - indexes 8 and 9 are also drawn from live state: they report the two switches that
+    // decide whether the link is there before you ask for it, which is the whole point of this release.
+    L"Bluetooth standby",
+    L"Start with Windows",
 };
 
 static void uiPaintTabs(HDC dc, const UiLayout& L) {
@@ -7745,6 +8914,9 @@ static void uiPaintToolbar(HDC dc, UiLayout& L) {
             case 9: b.enabled = phSel && gTab == TAB_FILES && !atThisPc; break;
             case 10: case 11: b.enabled = (gTab == TAB_FILES); b.active = (!gDualPane && gActivePane == (b.id - 10)); break;
             case 12: b.enabled = (gTab == TAB_FILES && L.cx >= 900); b.active = gDualPane; break;
+            // Deep search works on either pane's real folders, but not at the This PC level, where the
+            // rows are volumes rather than files.
+            case 14: b.enabled = (gTab == TAB_FILES && !atThisPc); b.active = ap.deepSearch; break;
             default: break;
         }
         L.tools[i].enabled = b.enabled;
@@ -7755,7 +8927,10 @@ static void uiPaintToolbar(HDC dc, UiLayout& L) {
         COLORREF line = b.active ? kColEmerald : kColLine;
         if (!b.enabled) { fill = kColChrome; line = kColLineSoft; }
         uiRound(dc, b.rc, fill, line, 6);
-        uiText(dc, RECT{b.rc.left + 2, b.rc.top, b.rc.right - 2, b.rc.bottom}, b.label,
+        std::wstring drawn = b.label;
+        // A mode switch that looks the same on and off is a mode the user cannot see.
+        if (b.id == 14 && b.active) drawn = L"Searching all folders";
+        uiText(dc, RECT{b.rc.left + 2, b.rc.top, b.rc.right - 2, b.rc.bottom}, drawn.c_str(),
                !b.enabled ? kColFaint : (b.active ? kColEmerald : kColText), gFontUi,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
@@ -7774,9 +8949,25 @@ static void uiPaintPaneChrome(HDC dc, const UiLayout& L, int slot, int paneId) {
     uiLine(dc, L.path[slot].left, L.path[slot].bottom - 1, L.path[slot].right, L.path[slot].bottom - 1, kColLine);
     RECT pr{L.path[slot].left + 12, L.path[slot].top, L.path[slot].right - 12, L.path[slot].bottom};
     const std::wstring crumb = uiPathCrumb(l.dir);
-    uiText(dc, pr, uiDriveLabel(paneId) + L"   \u203A   " + crumb,
+    // Under a search the folder named is where the walk started, not where the results live.
+    uiText(dc, pr, uiDriveLabel(paneId) + L"   \u203A   " + crumb +
+                   (l.deepSearch ? L"   \u203A   searching every folder under it" : L""),
            active ? kColText : kColDim, gFontUi);
-    if (!l.filter.empty()) {
+    if (l.deepSearch) {
+        // v3.0.0: a search chip, not a filter chip. Same place, different meaning - the rows below are
+        // matches from the whole tree, not a subset of the folder named on the breadcrumb, and a chip
+        // that said "filter" would imply they all came from here.
+        const std::wstring chip = l.filter.empty()
+            ? (L"search every folder   Enter runs it   Esc leaves")
+            : (L"search  \"" + l.filter + L"\"   " + std::to_wstring(l.items.size()) +
+               L" shown   Esc leaves");
+        const int cw = uiTextW(dc, chip, gFontSmall) + 22;
+        RECT cr{L.path[slot].right - cw - 10, L.path[slot].top + 3,
+                L.path[slot].right - 10, L.path[slot].bottom - 3};
+        uiRound(dc, cr, RGB(13, 40, 52), kColCyan, 6);
+        uiText(dc, RECT{cr.left + 10, cr.top, cr.right - 10, cr.bottom}, chip, RGB(165, 243, 252), gFontSmall,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    } else if (!l.filter.empty()) {
         const std::wstring chip = L"filter  \"" + l.filter + L"\"   " +
                                   std::to_wstring(l.items.size()) + L"/" +
                                   std::to_wstring(l.allItems.size()) + L"   Esc";
@@ -7860,12 +9051,30 @@ static void uiPaintPaneRows(HDC dc, const UiLayout& L, int slot, int paneId) {
     }
 
     if (l.items.empty() && !l.loading) {
+        // Three different facts, three different sentences. Collapsing them into "this folder is
+        // empty" is how a search that never ran looks like a search that found nothing.
+        std::wstring msg;
+        if (l.deepSearch && l.filter.empty()) {
+            msg = L"Type a name, then press Enter to search every folder under this one";
+        } else if (l.deepSearch) {
+            msg = L"Nothing under " + l.dir + L" is named like \"" + l.filter + L"\"";
+        } else if (!l.filter.empty() && !l.allItems.empty()) {
+            msg = L"Nothing here matches \"" + l.filter + L"\"  \u00B7  Esc clears the filter";
+        } else {
+            msg = L"This folder is empty";
+        }
         RECT t{lr.left, lr.top + h / 2 - 30, lr.right, lr.top + h / 2 + 30};
-        const std::wstring msg = (!l.filter.empty() && !l.allItems.empty())
-                                     ? (L"Nothing here matches \"" + l.filter + L"\"  \u00B7  Esc clears the filter")
-                                     : std::wstring(L"This folder is empty");
         uiText(dc, t, msg, kColDim, gFontUi,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // Under a search, the honest line goes below the headline: how much was actually looked at, and
+        // whether the walk stopped early. Without it, "nothing matched" is indistinguishable from
+        // "I gave up after 20,000 entries", and the second one means the file may well be there.
+        if (l.deepSearch && !l.searchNote.empty()) {
+            RECT note{lr.left + 16, lr.top + h / 2 + 34, lr.right - 16, lr.top + h / 2 + 74};
+            uiText(dc, note, l.searchNote, kColFaint, gFontSmall,
+                   DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        }
         SelectClipRgn(dc, nullptr);
         DeleteObject(clip);
         return;
@@ -8449,11 +9658,18 @@ static void uiPaintStatus(HDC dc, const UiLayout& L) {
         if (gRecentSel >= 0 && gRecentSel < n) left += L"  \u00B7  1 selected";
         left += L"  \u00B7  double-click opens the file, right-click for its folder";
     } else {
-        left = std::to_wstring(l.items.size()) +
-               (!l.filter.empty() && l.allItems.size() != l.items.size()
-                    ? (L" of " + std::to_wstring(l.allItems.size()) + L" matching")
-                    : L"") +
-               L" items";
+        if (l.deepSearch && !l.searchNote.empty()) {
+            // v3.0.0: the search's own counts, always visible. How many entries were scanned and
+            // whether the walk stopped early is the difference between "no matches" and "no matches
+            // where I looked", and the rows on screen cannot say which one they are.
+            left = l.searchNote;
+        } else {
+            left = std::to_wstring(l.items.size()) +
+                   (!l.filter.empty() && l.allItems.size() != l.items.size()
+                        ? (L" of " + std::to_wstring(l.allItems.size()) + L" matching")
+                        : L"") +
+                   L" items";
+        }
         if (l.loading) left += L"  \u00B7  reading\u2026";
         if (!sel.empty()) {
             left += L"  \u00B7  " + std::to_wstring(sel.size()) + L" selected";
@@ -8477,6 +9693,17 @@ static void uiPaintStatus(HDC dc, const UiLayout& L) {
     COLORREF bcol = kColEmerald;
     const std::wstring bt = uiBatteryText(li, false, bcol);
     if (!bt.empty()) mid += L"  \u00B7  phone " + bt;
+    // v3.0.0: this PC's own charge beside the phone's. Drawn only when Windows actually reported a
+    // battery - a desktop has none, and a percentage invented for it would be a gauge with a lie on it.
+    if (li.pcPowerKnown) {
+        wchar_t pc[64];
+        swprintf(pc, 64, L"  \u00B7  PC %d%%%s", li.pcPowerPct,
+                 li.pcPowerCharging ? L" charging" : (li.pcPowerOnAc ? L" mains" : L" battery"));
+        mid += pc;
+    }
+    // And whether the standby link is warm, which is the one number that says if a Wi-Fi drop is free.
+    if (li.standbyWarm) mid += L"  \u00B7  BT standby warm";
+    else if (li.standbyWanted) mid += L"  \u00B7  BT standby not warm";
     uiText(dc, RECT{L.cx / 2 - 260, L.status.top, L.cx / 2 + 200, L.status.bottom}, mid,
            li.problem.empty() ? kColEmerald : kColAmber, gFontSmall,
            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -8580,7 +9807,9 @@ static void uiPaintLinkTab(HDC dc, const UiLayout& L) {
          s.lan.empty() ? L"none yet" : std::to_wstring(s.lan.size()) + L" candidate(s)", kColDim);
 
     y += 278;
-    RECT c2{24, y, 24 + colW, y + 214};
+    // v3.0.0: taller, because the standby link now has four honest lines of its own. This card is
+    // where "does it connect fast?" gets answered with numbers rather than adjectives.
+    RECT c2{24, y, 24 + colW, y + 292};
     uiCard(dc, c2, L"Bluetooth RFCOMM link");
     yy = c2.top + 44;
     wchar_t pool[96];
@@ -8615,10 +9844,76 @@ static void uiPaintLinkTab(HDC dc, const UiLayout& L) {
     }
     if (!s.localAddress.empty()) {
         uiKv(dc, c2.left + 18, yy, colW - 40, L"This PC on Bluetooth", uiUtf8ToWide("bt://" ) + s.localAddress, kColDim);
+        yy += 20;
     }
 
-    y += 230;
-    RECT c3{24, y, 24 + colW, (std::min)(bot - 16, y + 150)};
+    /* --- v3.0.0: the standby link, stated as evidence -------------------------------
+     *
+     * Four lines, and each one exists because a claim without it would be uncheckable:
+     *  - the endpoint and where it came from, because "armed from a remembered handset" and "armed
+     *    after a twelve-second sweep" are different features wearing the same word;
+     *  - keep-alives sent versus answered, because `armed` is intent and `warm` is proof;
+     *  - takeovers versus takeover dials, which is the whole release in one number pair: a warm
+     *    standby must keep dials at zero, and any non-zero count says a switch cost a wait;
+     *  - the reason it is not warm, when it is not. Nothing here guesses a cause.
+     */
+    uiLine(dc, c2.left + 14, yy + 4, c2.right - 14, yy + 4, kColLine);
+    yy += 14;
+
+    const wchar_t* standbyHead = !s.standbyWanted ? L"off \u2014 a Wi-Fi drop needs a fresh dial"
+                                 : s.standbyWarm   ? L"warm \u2014 a Wi-Fi drop costs no dial"
+                                 : s.standbyArmed  ? L"arming\u2026"
+                                                   : L"on, but nothing is linked yet";
+    uiKv(dc, c2.left + 18, yy, colW - 40, L"Standby link", standbyHead,
+         !s.standbyWanted ? kColAmber : (s.standbyWarm ? kColEmerald : kColText));
+    yy += 20;
+
+    if (!s.standbyEndpoint.empty()) {
+        const std::wstring from = s.standbySource.empty() ? std::wstring()
+            : (s.standbySource == L"pinned"    ? L" (you chose it)"
+             : s.standbySource == L"persisted" ? L" (remembered)"
+             : s.standbySource == L"learned"   ? L" (the phone said so)"
+             : s.standbySource == L"paired"    ? L" (from Windows' paired list)"
+             : L"");
+        uiKv(dc, c2.left + 18, yy, colW - 40, L"Holding open", s.standbyEndpoint + from, kColText);
+        yy += 20;
+    }
+
+    {
+        wchar_t ka[128];
+        const long long ageSec = (s.standbyAgeMs >= 0) ? static_cast<long long>(s.standbyAgeMs / 1000) : -1;
+        if (ageSec >= 0) {
+            swprintf(ka, 128, L"%llu sent  \u00B7  %llu answered  \u00B7  last %llds ago",
+                     static_cast<unsigned long long>(s.standbyKeepalives),
+                     static_cast<unsigned long long>(s.standbyReplies), ageSec);
+        } else {
+            swprintf(ka, 128, L"%llu sent  \u00B7  %llu answered",
+                     static_cast<unsigned long long>(s.standbyKeepalives),
+                     static_cast<unsigned long long>(s.standbyReplies));
+        }
+        uiKv(dc, c2.left + 18, yy, colW - 40, L"Keep-alives", ka,
+             s.standbyReplies > 0 ? kColEmerald : kColDim);
+        yy += 20;
+    }
+
+    {
+        // The number that makes "no waiting time" a claim somebody can check.
+        wchar_t fo[128];
+        swprintf(fo, 128, L"%llu handover(s)  \u00B7  %llu needed a dial",
+                 static_cast<unsigned long long>(s.standbyFailovers),
+                 static_cast<unsigned long long>(s.standbyFailoverDials));
+        uiKv(dc, c2.left + 18, yy, colW - 40, L"Takeovers", fo,
+             (s.standbyFailovers > 0 && s.standbyFailoverDials == 0) ? kColEmerald
+             : (s.standbyFailoverDials > 0 ? kColAmber : kColDim));
+        yy += 20;
+    }
+
+    if (!s.standbyWarm && !s.standbyReason.empty()) {
+        uiKv(dc, c2.left + 18, yy, colW - 40, L"Why not warm", s.standbyReason, kColAmber);
+    }
+
+    y += 308;
+    RECT c3{24, y, 24 + colW, (std::min)(bot - 16, y + 132)};
     uiCard(dc, c3, L"Paired Bluetooth devices");
     yy = c3.top + 44;
     if (s.paired.empty()) {
@@ -8640,13 +9935,42 @@ static void uiPaintLinkTab(HDC dc, const UiLayout& L) {
         uiRound(dc, r, hov ? kColBtnHover : kColBtn, hov ? kColEmerald : kColLine, 7);
         // The last button reports the drive-reach switch it toggles, so its label cannot be static.
         std::wstring label = kLinkBtnLabels[i];
+        COLORREF col = kColText;
         if (i == 7) {
             label = s.allowOtherDrives
                         ? (L"Other drives: reachable (" + std::to_wstring(s.volumeCount) + L")")
                         : (L"Other drives: blocked (" + s.pcRootLetter + L": only)");
+            if (!s.allowOtherDrives) col = kColAmber;
+        } else if (i == 8) {
+            // The label states the proof, not the intention: "warm" means a keep-alive was answered,
+            // which is the difference between a takeover costing nothing and costing a dial.
+            if (!s.standbyWanted) {
+                label = L"Bluetooth standby: off";
+                col = kColAmber;
+            } else if (s.standbyWarm) {
+                label = L"Bluetooth standby: warm (no wait)";
+                col = kColEmerald;
+            } else if (s.standbyArmed) {
+                label = L"Bluetooth standby: arming\u2026";
+            } else {
+                label = L"Bluetooth standby: on, not linked yet";
+                col = kColAmber;
+            }
+        } else if (i == 9) {
+            // `enabled` is the choice and `installed` is what the registry says. When they disagree the
+            // button has to show the disagreement, because a tick that was never written is exactly how
+            // "it did not start this morning" gets reported as a ChainIt bug.
+            if (s.autostartInstalled) {
+                label = L"Start with Windows: on";
+                col = kColEmerald;
+            } else if (s.autostartWanted) {
+                label = L"Start with Windows: not written";
+                col = kColAmber;
+            } else {
+                label = L"Start with Windows: off";
+            }
         }
-        uiText(dc, RECT{r.left + 14, r.top, r.right - 14, r.bottom}, label,
-               (i == 7 && !s.allowOtherDrives) ? kColAmber : kColText, gFontUi);
+        uiText(dc, RECT{r.left + 14, r.top, r.right - 14, r.bottom}, label, col, gFontUi);
     }
 }
 
@@ -8675,6 +9999,55 @@ static void uiPaintAboutTab(HDC dc, const UiLayout& L) {
            L"Built by Qmer", RGB(167, 243, 208), gFontBold);
     y += 64;
 
+    /* v3.0.0: this PC's own state, and whether it starts itself.
+     *
+     * The phone has always reported its charge so the PC could judge whether a long session would
+     * survive; the PC reported nothing, and the phone is the screen in your hand when this lid is
+     * shut. Both directions are drawn here too, because a laptop at 9 % is worth knowing about before
+     * a two-hour transfer rather than after it. Nothing is invented: a desktop with no battery says
+     * so in words, and a Run key that was not written says that rather than showing a tick.
+     */
+    {
+        const UiLinkInfo s = uiLinkInfo();
+        RECT mine{24, y, 24 + w, y + 60};
+        const bool healthy = s.pcPowerKnown ? (!s.pcPowerOnAc && s.pcPowerPct <= 20 ? false : true) : true;
+        uiRound(dc, mine, healthy ? kColChrome : RGB(40, 27, 14), healthy ? kColLine : kColAmber, 10);
+
+        std::wstring powerLine;
+        COLORREF powerCol = kColDim;
+        if (!s.pcPowerKnown) {
+            powerLine = (s.pcFormFactor == L"desktop")
+                            ? L"This PC has no battery \u2014 it runs on mains"
+                            : L"This PC did not report a battery level";
+        } else {
+            wchar_t buf[128];
+            swprintf(buf, 128, L"This PC: %d%%  \u00B7  %s%s%s",
+                     s.pcPowerPct,
+                     s.pcPowerOnAc ? L"on mains" : L"on battery",
+                     s.pcPowerCharging ? L"  \u00B7  charging" : L"",
+                     s.pcPowerSaving ? L"  \u00B7  battery saver on" : L"");
+            powerLine = buf;
+            powerCol = (!s.pcPowerOnAc && s.pcPowerPct <= 20) ? kColAmber : kColEmerald;
+        }
+        uiText(dc, RECT{mine.left + 18, mine.top + 8, mine.right - 90, mine.top + 28}, powerLine, powerCol, gFontUi);
+
+        if (s.pcPowerKnown) {
+            // The same gauge the phone's charge gets, so the two are read the same way.
+            uiDrawBattery(dc, mine.right - 78, mine.top + 8, s.pcPowerPct, s.pcPowerCharging, true);
+        }
+
+        std::wstring startLine = s.autostartInstalled
+            ? L"Starts with Windows \u2014 comes up in the tray at logon and does not take focus"
+            : (s.autostartWanted
+                ? (L"Start with Windows is on but the Run key was not written"
+                   + (s.autostartProblem.empty() ? std::wstring() : (L" \u2014 " + s.autostartProblem)))
+                : L"Does not start with Windows \u2014 use the Link tab button to switch that on");
+        uiText(dc, RECT{mine.left + 18, mine.top + 32, mine.right - 18, mine.bottom - 8}, startLine,
+               s.autostartInstalled ? kColDim : kColAmber, gFontSmall,
+               DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        y += 74;
+    }
+
     struct Tile { const wchar_t* t; const wchar_t* d; };
     const Tile tiles[] = {
         {L"Fully native window",
@@ -8695,6 +10068,18 @@ static void uiPaintAboutTab(HDC dc, const UiLayout& L) {
         {L"Pairing key required",
          L"Every request needs CHAINIT-SIBLING. Five failures in 60 seconds lock the caller out for "
          L"30 seconds; a wrong key is a 401, a disabled Sibling is a 403."},
+        {L"The Bluetooth link is already there",
+         L"A standby RFCOMM channel is kept warm beside Wi-Fi, so switching Wi-Fi off hands over with "
+         L"no discovery and no dial. The Link tab counts handovers and how many needed a dial."},
+        {L"Battery in both directions",
+         L"The phone reports charge, plug and temperature over Bluetooth as well as Wi-Fi, and the "
+         L"phone shows this PC's own battery. A PC with no battery says so instead of drawing a gauge."},
+        {L"Search, not just sort",
+         L"Find a file by name in one folder or down the whole tree, on Windows and on the phone. "
+         L"Every result states how many entries were scanned and whether the walk stopped early."},
+        {L"Share without opening anything",
+         L"ChainIt is in every app's share sheet. Tapping it sends the file to the PC from the "
+         L"background service, with progress in the notification and no ChainIt screen at all."},
     };
     const int tileH = 76;
     for (size_t i = 0; i < sizeof(tiles) / sizeof(tiles[0]); ++i) {
@@ -8886,6 +10271,26 @@ static void uiRunTool(int id) {
             if (gDualPane && gPane[PANE_PHONE].items.empty()) uiReload(PANE_PHONE);
             break;
         case 13: uiShowDrivesMenu(); break;
+        case 14: {
+            // Toggles deep search for the active pane. Turning it off goes back to browsing the same
+            // folder, because leaving the user on a stale result set with the button un-lit would be a
+            // mode they cannot see.
+            UiList& l = gPane[pane];
+            if (l.deepSearch) {
+                l.deepSearch = false;
+                l.searchNote.clear();
+                l.filter.clear();
+                uiReload(pane);
+                uiToast(L"Search off \u2014 typing filters this folder again.", 4000);
+            } else {
+                l.deepSearch = true;
+                l.searchNote = L"Search every folder under " + l.dir +
+                               L" \u00B7  type a name, then press Enter";
+                uiToast(L"Searching every folder under this one \u2014 type a name and press Enter. "
+                        L"Esc or this button comes back.", 8000);
+            }
+            break;
+        }
         default: break;
     }
     if (gMainHwnd) InvalidateRect(gMainHwnd, nullptr, FALSE);
@@ -8965,6 +10370,75 @@ static void uiRunLink(int id) {
                 uiToast(L"Other drives blocked \u2014 only the profile folder is reachable now.", 6000);
                 uiLoadPaneAsync(PANE_PC, gPane[PANE_PC].dir);
             }
+            break;
+        }
+        case 8: {
+            // v3.0.0: the switch that decides whether losing Wi-Fi costs seconds or nothing.
+            bool want = false;
+            {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                gState.btAlwaysArmed = !gState.btAlwaysArmed;
+                want = gState.btAlwaysArmed;
+                if (!want) {
+                    // A link nobody is holding open must not keep reporting itself warm.
+                    gState.standbyArmed = false;
+                    gState.standbyWarm = false;
+                }
+            }
+            if (!want) btPoolReset();
+            persistSettings();
+            if (want) {
+                addLogLocked("BLUETOOTH", "Bluetooth standby armed",
+                             "An RFCOMM link is now held open alongside whatever transport is carrying traffic, "
+                             "so switching Wi-Fi off hands over with no discovery and no dial.");
+                uiToast(L"Bluetooth standby armed \u2014 the link stays warm beside Wi-Fi, so switching Wi-Fi "
+                        L"off costs no wait. The button turns green once a keep-alive is answered.", 9000);
+            } else {
+                addLogLocked("BLUETOOTH", "Bluetooth standby released",
+                             "Nothing is holding the RFCOMM link open now. When Wi-Fi drops, ChainIt has to "
+                             "discover the handset and dial it before files move again.");
+                uiToast(L"Bluetooth standby released \u2014 when Wi-Fi drops ChainIt must rediscover and dial the "
+                        L"phone first, which takes seconds.", 9000);
+            }
+            InvalidateRect(gMainHwnd, nullptr, FALSE);
+            break;
+        }
+        case 9: {
+            // v3.0.0: starts ChainIt at logon. The reply is the registry's, not the toggle's.
+            bool want = false;
+            {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                gState.autostartEnabled = !gState.autostartEnabled;
+                want = gState.autostartEnabled;
+            }
+            persistSettings();
+            refreshAutostartState();
+
+            bool installed = false, wanted = false;
+            std::string cmd, problem;
+            {
+                std::lock_guard<std::mutex> lk(gState.mtx);
+                installed = gState.autostartInstalled;
+                wanted = gState.autostartEnabled;
+                cmd = gState.autostartCommand;
+                problem = gState.autostartProblem;
+            }
+            if (wanted && installed) {
+                addLogLocked("SIBLING", "ChainIt will start with Windows",
+                             "Run key: " + cmd + ". At logon it starts in the tray with /startup and does not take focus.");
+                uiToast(L"ChainIt starts with Windows \u2014 it comes up in the tray at logon and does not "
+                        L"steal focus. Verified by reading the Run key back.", 9000);
+            } else if (wanted && !installed) {
+                addLogLocked("SIBLING", "ChainIt could not be registered to start with Windows",
+                             problem.empty() ? "The Run key was not written." : problem);
+                uiToast(uiUtf8ToWide(problem.empty() ? "The Run key could not be written, so ChainIt will not start with Windows."
+                                                     : problem), 10000);
+            } else {
+                addLogLocked("SIBLING", "ChainIt will not start with Windows",
+                             "The Run key was removed. ChainIt still runs whenever you start it yourself.");
+                uiToast(L"ChainIt will no longer start with Windows \u2014 the Run key was removed.", 7000);
+            }
+            InvalidateRect(gMainHwnd, nullptr, FALSE);
             break;
         }
         default: break;
@@ -9123,6 +10597,12 @@ static bool uiOnKey(HWND hwnd, UINT vk, bool ctrl, bool shift, bool alt) {
         case VK_END:   uiMoveFocus(pane, (int)gPane[pane].items.size(), shift, ctrl); return true;
         case VK_RETURN:
             if (alt) { uiOpRename(pane); return true; }
+            if (gPane[pane].deepSearch && !gPane[pane].filter.empty()) {
+                // The query is in the type-ahead box, so Enter is what runs it. Opening the focused
+                // row would be wrong here: the rows on screen are the last search's results.
+                uiRunDeepSearch(pane);
+                return true;
+            }
             uiOpOpen(pane, gPane[pane].focused);
             return true;
         case VK_BACK:
@@ -9130,7 +10610,14 @@ static bool uiOnKey(HWND hwnd, UINT vk, bool ctrl, bool shift, bool alt) {
             // level, which is what Explorer does.
             if (!gPane[pane].filter.empty()) {
                 gPane[pane].filter.pop_back();
-                uiApplyFilter(gPane[pane]);
+                if (gPane[pane].deepSearch) {
+                    gPane[pane].searchNote = gPane[pane].filter.empty()
+                        ? (L"Search every folder under " + gPane[pane].dir + L" \u00B7  type a name, then press Enter")
+                        : (L"Search every folder under " + gPane[pane].dir + L" for \u201C" + gPane[pane].filter +
+                           L"\u201D  \u00B7  press Enter to run it");
+                } else {
+                    uiApplyFilter(gPane[pane]);
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return true;
             }
@@ -9146,7 +10633,24 @@ static bool uiOnKey(HWND hwnd, UINT vk, bool ctrl, bool shift, bool alt) {
         case VK_ESCAPE:
             if (!gPane[pane].filter.empty()) {
                 gPane[pane].filter.clear();
+                if (gPane[pane].deepSearch) {
+                    // First Esc empties the query but keeps search mode, so a mis-typed search does not
+                    // throw away the mode the user just switched on.
+                    gPane[pane].searchNote = L"Search every folder under " + gPane[pane].dir +
+                                             L" \u00B7  type a name, then press Enter";
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return true;
+                }
                 uiApplyFilter(gPane[pane]);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return true;
+            }
+            if (gPane[pane].deepSearch) {
+                // Nothing typed: Esc is the way out of search mode, back to browsing this folder.
+                gPane[pane].deepSearch = false;
+                gPane[pane].searchNote.clear();
+                uiReload(pane);
+                uiToast(L"Back to browsing \u2014 the type-ahead filters this folder again.", 4000);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return true;
             }
@@ -9159,9 +10663,15 @@ static bool uiOnKey(HWND hwnd, UINT vk, bool ctrl, bool shift, bool alt) {
         case 'V': if (ctrl) { uiOpPaste(pane); return true; } break;
         case 'N': if (ctrl && shift) { uiOpNewFolder(pane); return true; } break;
         case 'F': if (ctrl) {
+                      // v3.0.0: Ctrl+F searches every folder, which is what "Find" means everywhere
+                      // else. Plain typing still filters the open folder, and Esc comes back.
                       gPane[pane].filter.clear();
-                      uiApplyFilter(gPane[pane]);
-                      uiToast(L"Type to filter this pane \u00B7 Esc clears it");
+                      gPane[pane].deepSearch = true;
+                      gPane[pane].searchNote = L"Search every folder under " + gPane[pane].dir +
+                                               L" \u00B7  type a name, then press Enter";
+                      uiToast(L"Ctrl+F searches every folder under this one \u00B7 type a name, press "
+                              L"Enter \u00B7 Esc comes back", 7000);
+                      InvalidateRect(hwnd, nullptr, FALSE);
                       return true;
                   }
                   break;
@@ -9496,7 +11006,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (GetKeyState(VK_CONTROL) & 0x8000) return 0;
             UiList& l = gPane[gActivePane];
             if (l.filter.size() < 64) l.filter.push_back(ch);
-            uiApplyFilter(l);
+            if (l.deepSearch) {
+                // v3.0.0: a deep search is a request, not a filter. Running one per keystroke over
+                // RFCOMM would put a whole-tree walk on the same serialized stream a transfer uses,
+                // for queries nobody meant. The pane says what is pending and Enter runs it.
+                l.searchNote = L"Search every folder under " + l.dir + L" for \u201C" + l.filter +
+                               L"\u201D  \u00B7  press Enter to run it  \u00B7  Esc goes back to this folder";
+            } else {
+                uiApplyFilter(l);
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -9601,9 +11119,16 @@ static void showNativeMainWindow() {
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(gMainIconSm ? gMainIconSm : gMainIcon));
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL2, reinterpret_cast<LPARAM>(gMainIconSm ? gMainIconSm : gMainIcon));
 
-    ShowWindow(hwnd, SW_SHOWNORMAL);
-    UpdateWindow(hwnd);
-    SetForegroundWindow(hwnd);
+    if (gStartHidden) {
+        // Created but not shown: the engine is running and the tray icon exists, and nothing has
+        // stolen focus from whatever the user was doing when they logged in.
+        ShowWindow(hwnd, SW_HIDE);
+        UpdateWindow(hwnd);
+    } else {
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+    }
 
     uiFontsInit();
     gLayout = uiComputeLayout(hwnd);
@@ -9847,6 +11372,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
             const bool silent = cmdLine.find(L"/S") != std::wstring::npos || cmdLine.find(L"/s") != std::wstring::npos;
             return runUninstallMode(silent);
         }
+        // Started by Windows at logon: come up in the tray, do not take focus (v3.0.0).
+        gStartHidden = (cmdLine.find(L"/startup") != std::wstring::npos ||
+                        cmdLine.find(L"/STARTUP") != std::wstring::npos);
     }
 
     // Prevent duplicate instances; if already running, just bring up the ChainIt File Manager window!
@@ -9932,10 +11460,36 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
                          kChainItPhoneUuidStr + " / PC receiver UUID " + kChainItPcUuidStr + ".");
     }
 
+    // Read this PC's power state once before the first snapshot, and bring the Run key into line with
+    // the persisted choice. Doing it here rather than lazily means a key that could not be written is
+    // reported in the log on the first run, not discovered the next morning when ChainIt did not start.
+    readPcPower();
+    refreshAutostartState();
+    {
+        std::lock_guard<std::mutex> lk(gState.mtx);
+        if (gState.autostartEnabled && !gState.autostartInstalled) {
+            addLogLocked("SIBLING", "ChainIt will not start with Windows yet",
+                         gState.autostartProblem.empty()
+                             ? std::string("The Run key is not present. Open the About tab and switch \"Start with Windows\" on.")
+                             : gState.autostartProblem);
+        } else if (gState.autostartEnabled && gState.autostartInstalled) {
+            addLogLocked("SIBLING", "ChainIt starts with Windows",
+                         "Run key: " + gState.autostartCommand + ". At logon it starts in the tray with /startup and does not take focus.");
+        }
+        if (gState.btAlwaysArmed) {
+            addLogLocked("BLUETOOTH", "Bluetooth standby enabled",
+                         "An RFCOMM link is held open alongside whatever transport is carrying traffic, so switching Wi-Fi off hands over with no discovery and no dial.");
+        }
+    }
+
     std::thread(httpServerLoop).detach();
     std::thread(discoveryLoop).detach();
     std::thread(bluetoothDiscoveryLoop).detach();
     std::thread(bluetoothServerLoop).detach();
+    // v3.0.0: holds one RFCOMM link open whatever else is carrying traffic, so a Wi-Fi drop is a
+    // takeover rather than a discovery. Started last because it competes for the same radio as the
+    // sweep above, and the sweep should get its first pass in before anything else dials.
+    std::thread(btStandbyLoop).detach();
     mountZDriveAsync();
 
     // Create Win32 System Tray Icon

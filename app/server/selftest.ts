@@ -1061,6 +1061,448 @@ async function run() {
     '✓ Truncated upload refused (400 that explains itself, nothing written, nothing recorded as a share)'
   );
 
+  // ---- 13. A link that is already there: the standby, and what a takeover costs (v3.0.0) ----
+  //
+  // Bluetooth used to be armed only as a side-effect of Wi-Fi traffic - the endpoint was learned from
+  // a UDP beacon, and the periodic arm attempt lived inside the beacon handler - so switching Wi-Fi
+  // off removed the mechanism that kept Bluetooth alive. These assertions are about the replacement:
+  // a link held open by its own loop, from an endpoint that survives a restart, whose takeover costs
+  // no dial at all.
+  {
+    const env = async (patch: Record<string, unknown>) => {
+      const r = await fetch(`${BASE}/api/environment/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      assert.equal(r.status, 200, `environment update accepted (${JSON.stringify(patch).slice(0, 80)})`);
+      return r.json();
+    };
+    const state = async () => (await fetch(`${BASE}/api/state`)).json();
+
+    // 0 ms means every state recompute sends one keep-alive, so a test can watch a link stay warm
+    // over many ticks and count what it cost. The preview has no radio to hold open; this is the knob
+    // that stands in for one, exactly as transferChunkDelayMs stands in for a slow link.
+    await env({
+      standbyKeepaliveMs: 0,
+      sharedWifiAvailable: true,
+      usbPlugged: false,
+      localHotspotActive: false,
+      onlineP2pEnabled: false,
+      bluetoothEnabled: true,
+      btPairedAddress: 'AA:BB:CC:DD:EE:FF',
+      probeFailures: {},
+    });
+
+    // Earlier sections pinned a bt:// endpoint by hand, and a pin is a decision that outranks
+    // anything the engine worked out. Clear it by linking an IP, so this section starts from a known
+    // place and can then assert both resolution paths instead of inheriting whichever one ran last.
+    const unpin = await fetch(`${BASE}/api/transport/connect-ip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneIp: '192.168.1.77' }),
+    });
+    assert.equal(unpin.status, 200, 'linking an IP clears a hand-pinned Bluetooth endpoint');
+
+    // The remembered handset survives a restart - which is the point of remembering it - so a test
+    // that wants to watch the fallback path has to forget it explicitly. Forgetting is a real control
+    // (re-pairing a phone, replacing one) and not a test hook.
+    const forgot = await fetch(`${BASE}/api/settings/bluetooth-standby`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ forget: true }),
+    });
+    assert.equal(forgot.status, 200);
+    const forgotBody = await forgot.json();
+    assert.equal(forgotBody.ok, true);
+    assert.equal(forgotBody.parkedAfterForget, 0, 'forgetting drops every parked channel along with the address');
+    assert.equal(
+      forgotBody.standby.armed,
+      true,
+      'and the standby re-arms immediately from the paired cache: forgetting a stale address redirects ' +
+        'the link, it does not switch the feature off'
+    );
+    // The only moment the paired-cache fallback is observable: the first successful dial remembers
+    // the handset, and every resolution after that reports the remembered one instead.
+    assert.equal(forgotBody.resolvesTo.source, 'paired', 'so with nothing pinned or remembered, the next dial comes from the paired-device cache');
+    assert.match(
+      String(forgotBody.resolvesTo.endpoint),
+      /^bt:\/\/AA:BB:CC:DD:EE:FF(:\d+)?$/,
+      'and it is the paired handset, resolved with no UDP beacon involved - which is what makes it work ' +
+        'with Wi-Fi off. A channel suffix is present when an earlier dial cached one, which is the ' +
+        'optimisation, not a different handset.'
+    );
+
+    let st = await state();
+    assert.equal(st.btAlwaysArmed, true, 'the standby link is held open by default: "always active" is the feature, not an opt-in');
+    assert.equal(st.activeTransportId, 'wifi_lan', 'Wi-Fi still carries the traffic - the standby is a second link, not a slower first choice');
+    assert.equal(st.standby.armed, true, 'and Bluetooth is armed underneath it, which is the whole point');
+    assert.equal(st.standby.transportId, 'bluetooth');
+    assert.ok(
+      String(st.standby.endpoint).startsWith('bt://'),
+      `the standby names a real endpoint (got "${st.standby.endpoint}")`
+    );
+    assert.equal(
+      st.standby.source,
+      'persisted',
+      'and once that first dial has answered, the handset is remembered - so the next cold start needs ' +
+        'no paired-device enumeration at all. paired -> persisted is the intended progression, not a flip.'
+    );
+    assert.equal(
+      st.standby.endpoint,
+      'bt://AA:BB:CC:DD:EE:FF:7',
+      'remembered with the channel it actually answered on, which is what makes the next dial warm'
+    );
+
+    // The other end of the resolution order: an address the user typed outranks what the engine
+    // remembered, so a persisted last-good cannot quietly take over from a deliberate choice.
+    const pin = await fetch(`${BASE}/api/transport/connect-ip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneIp: 'bt://AA:BB:CC:DD:EE:FF' }),
+    });
+    assert.equal(pin.status, 200, 'a Bluetooth endpoint can be pinned by hand');
+    st = await state();
+    assert.equal(st.standby.source, 'pinned', 'and a hand-pinned address is reported as the source it is');
+    assert.equal(st.standby.endpoint, 'bt://AA:BB:CC:DD:EE:FF:7', 'resolved to the channel the listener actually sits on');
+    // Back to the cache-resolved case for the rest of the section. Unpinning alone is not enough:
+    // the successful dial above remembered the handset, so the next resolution would report
+    // 'persisted'. Forgetting it is what puts the fallback path back in front of the test.
+    await fetch(`${BASE}/api/transport/connect-ip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneIp: '192.168.1.77' }),
+    });
+    const forgotAgain = await fetch(`${BASE}/api/settings/bluetooth-standby`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ forget: true }),
+    });
+    assert.equal((await forgotAgain.json()).parkedAfterForget, 0, 'and forgetting is idempotent in its effect');
+    st = await state();
+    assert.ok(
+      ['paired', 'persisted'].includes(String(st.standby.source)),
+      `and with the pin released it is back to a memory-backed source (got "${st.standby.source}")`
+    );
+
+    // Deltas, not absolutes: these counters have been running since the section started (and the
+    // standby's since the process did), so an absolute "1" would be a claim about history the test
+    // did not set up. What matters is what the next four keep-alives cost.
+    const dialsAtStart = st.bluetooth?.dials ?? 0;
+    const standbyDialsAtStart = st.standby.dials;
+    const keepalivesAtStart = st.standby.keepalives;
+    for (let i = 0; i < 4; i += 1) st = await state();
+
+    assert.equal(st.standby.warm, true, 'a keep-alive reached the handset, so the link is warm and not merely configured');
+    assert.ok(
+      st.standby.keepalives - keepalivesAtStart >= 4,
+      `four more keep-alives were actually sent (got ${st.standby.keepalives - keepalivesAtStart})`
+    );
+    assert.equal(
+      st.standby.keepaliveReplies,
+      st.standby.keepalives,
+      'and every one was answered - a standby that silently fails is worse than none, because it looks armed'
+    );
+    assert.equal(st.standby.consecutiveFailures, 0);
+    assert.equal(
+      st.standby.dials - standbyDialsAtStart,
+      0,
+      'four more keep-alives on an already-warm link cost ZERO dials: each one reuses the parked channel. ' +
+        'This is the difference between holding a link open and re-dialling it every four seconds.'
+    );
+    assert.equal(
+      (st.bluetooth?.dials ?? 0) - dialsAtStart,
+      0,
+      'and the link counters agree - the warm ticks are reuses, not dials that went uncounted'
+    );
+    assert.ok(
+      st.standby.keepalives >= st.standby.dials * 2,
+      `across the whole run the link was held open rather than rebuilt: ${st.standby.keepalives} keep-alives for ${st.standby.dials} dials`
+    );
+    assert.equal(
+      st.environment.phoneTelemetryTransport,
+      'bluetooth',
+      'the keep-alive is first-hand evidence from the handset, so the phone battery reading stays live ' +
+        'over Bluetooth alone. This is why "no battery on BT" was really "no link on BT".'
+    );
+
+    // --- the takeover ---
+    const dialsBeforeFailover = st.bluetooth?.dials ?? 0;
+    const failoversBefore = st.standby.failovers;
+    const failoverDialsBefore = st.standby.failoverDials;
+    await env({ sharedWifiAvailable: false });
+    st = await state();
+    assert.equal(st.activeTransportId, 'bluetooth', 'Wi-Fi off -> the standby takes over in the same recompute, with nothing to discover');
+    assert.equal(st.standby.failovers - failoversBefore, 1, 'one takeover counted');
+    assert.equal(
+      st.standby.failoverDials - failoverDialsBefore,
+      0,
+      'and it cost ZERO dials, because the channel was already open. This is the number that turns ' +
+        '"no waiting time" from an intention into a measured fact.'
+    );
+    assert.equal(
+      st.bluetooth?.dials ?? 0,
+      dialsBeforeFailover,
+      'confirmed against the link counters: no dial happened at the moment of takeover'
+    );
+
+    // --- the other half of the claim: release the standby and the same drop has to dial ---
+    await env({ sharedWifiAvailable: true });
+    st = await state();
+    const off = await fetch(`${BASE}/api/settings/bluetooth-standby`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ armed: false }),
+    });
+    assert.equal(off.status, 200);
+    const offBody = await off.json();
+    assert.equal(offBody.ok, true);
+    assert.equal(offBody.btAlwaysArmed, false);
+    assert.equal(offBody.standby.armed, false, 'releasing the link takes it out of the armed state');
+    assert.ok(
+      String(offBody.standby.reason).length > 15,
+      'and states the cost of the choice in words, rather than just acknowledging the toggle'
+    );
+    assert.equal(offBody.parkedChannels, 0, 'the parked channel is dropped, so nothing reports itself warm that is not');
+
+    st = await state();
+    const dialsBeforeCold = st.bluetooth?.dials ?? 0;
+    const failoverDialsBeforeCold = st.standby.failoverDials;
+    await env({ sharedWifiAvailable: false });
+    st = await state();
+    assert.equal(st.activeTransportId, 'bluetooth', 'the link still comes up: releasing the standby costs time, not capability');
+    assert.ok(
+      st.standby.failoverDials > failoverDialsBeforeCold,
+      'but the takeover now needs a dial - and that dial is precisely the seconds the standby exists to remove'
+    );
+    assert.ok(
+      (st.bluetooth?.dials ?? 0) > dialsBeforeCold,
+      'visible in the link counters too, so the cost is not hidden by the standby being off'
+    );
+
+    // A bad toggle value is refused rather than ignored.
+    const bad = await fetch(`${BASE}/api/settings/bluetooth-standby`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ armed: 'yes' }),
+    });
+    assert.equal(bad.status, 400, '"armed" must be a boolean; a string is a 400, not a silent no-op');
+
+    await fetch(`${BASE}/api/settings/bluetooth-standby`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ armed: true }),
+    });
+    await env({ sharedWifiAvailable: true });
+  }
+  console.log(
+    '✓ Bluetooth standby verified (armed under Wi-Fi, one dial for many keep-alives, takeover at zero dials, battery live over BT alone)'
+  );
+
+  // ---- 14. A dead link is reported down at once, not when its TTL expires ----
+  {
+    const env = async (patch: Record<string, unknown>) => {
+      const r = await fetch(`${BASE}/api/environment/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+    const state = async () => (await fetch(`${BASE}/api/state`)).json();
+
+    await env({ standbyKeepaliveMs: 0, sharedWifiAvailable: true, usbPlugged: false, probeFailures: {} });
+    let st = await state();
+    st = await state(); // warm the standby so the failover below has a channel to take
+    assert.equal(st.activeTransportId, 'wifi_lan', 'baseline: Wi-Fi is up and answering');
+    assert.equal(st.standby.warm, true, 'baseline: the standby is warm');
+
+    await env({ probeFailures: { wifi_lan: 1 } });
+    st = await state();
+    const one = st.transports.find((t: { id: string }) => t.id === 'wifi_lan');
+    assert.equal(one.available, true, 'ONE unanswered probe does not condemn a link - a single dropped probe on a radio is ordinary');
+    assert.equal(st.activeTransportId, 'wifi_lan', 'and traffic is not thrown onto a 45x slower link because of it');
+
+    const failoverDialsBefore = st.standby.failoverDials;
+    await env({ probeFailures: { wifi_lan: 2 } });
+    st = await state();
+    const two = st.transports.find((t: { id: string }) => t.id === 'wifi_lan');
+    assert.equal(
+      two.available,
+      false,
+      'TWO unanswered probes mark the link down immediately. It used to keep being offered for up to ' +
+        '12 s while every request in that window timed out - that was the "waiting time".'
+    );
+    assert.match(
+      String(two.statusNote),
+      /unanswered/,
+      'and the note says what was observed, instead of guessing that the router is gone'
+    );
+    assert.notEqual(st.activeTransportId, 'wifi_lan', 'so traffic moves off it in the same recompute');
+    assert.equal(st.activeTransportId, 'bluetooth', 'onto the standby');
+    assert.equal(
+      st.standby.failoverDials,
+      failoverDialsBefore,
+      'again at no dial cost: a link that stopped answering hands over to one that was already open'
+    );
+
+    await env({ probeFailures: {}, sharedWifiAvailable: true });
+    st = await state();
+    const restored = st.transports.find((t: { id: string }) => t.id === 'wifi_lan');
+    assert.equal(restored.available, true, 'and a link that answers again is offered again at once');
+    assert.equal(st.activeTransportId, 'wifi_lan', 'with traffic back on the faster link');
+  }
+  console.log(
+    '✓ Immediate failover verified (one dropped probe tolerated, two mark the link down at once, no TTL wait)'
+  );
+
+  // ---- 15. This PC's own power, and starting with Windows: both reported honestly ----
+  {
+    const pc = await (await fetch(`${BASE}/api/pc/status`)).json();
+    assert.equal(pc.ok, true);
+    assert.ok(typeof pc.pcName === 'string' && pc.pcName.length > 0, 'names the PC the phone is looking at');
+    assert.equal(pc.version.length > 0, true, 'and its version, so the phone can tell an old PC from a new one');
+    assert.equal(
+      pc.power.known,
+      false,
+      'this runtime has no battery to read and says so, instead of reporting a plausible percentage - ' +
+        'the same rule the phone telemetry already follows'
+    );
+    assert.equal(pc.power.formFactor, 'desktop');
+    assert.match(String(pc.powerNote), /no battery/i, 'in a sentence a phone screen can show verbatim');
+    assert.ok(pc.uptimeSec >= 0, 'and how long it has been up, which is what "always active" can be checked against');
+
+    const st = await (await fetch(`${BASE}/api/state`)).json();
+    assert.equal(st.pcPower.known, false, '/api/state carries the same honest gate as the phone-facing endpoint');
+    assert.equal(st.pcPower.pct, 0, 'and no number nobody measured');
+
+    const auto = await (await fetch(`${BASE}/api/app/autostart`)).json();
+    assert.equal(auto.ok, true);
+    assert.equal(auto.enabled, true, 'starting with Windows is on by default, because "always active" is the point');
+    assert.equal(auto.installed, false, 'but this preview cannot write a Run key and does not claim to have');
+    assert.ok(
+      String(auto.problem).length > 10,
+      'the gap between the choice and the registry is stated - a toggle that lies is worse than no toggle'
+    );
+
+    const refused = await fetch(`${BASE}/api/app/autostart`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(refused.status, 501, 'asking this runtime to install it is refused with 501, not answered ok:true');
+    const refusedBody = await refused.json();
+    assert.equal(refusedBody.ok, false);
+    assert.match(String(refusedBody.message), /Run key/, 'and names the key that would have to be written');
+    assert.match(String(refusedBody.message), /ChainIt-Windows\.exe/, 'and which binary writes it');
+
+    const badAuto = await fetch(`${BASE}/api/app/autostart`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: 'yes' }),
+    });
+    assert.equal(badAuto.status, 400, 'a non-boolean is a 400');
+  }
+  console.log(
+    '✓ PC power + autostart verified (no invented battery, choice and registry reported separately, unsupported install refused with 501)'
+  );
+
+  // ---- 16. Search: one folder, or the whole tree, and honest about how much was looked at ----
+  {
+    const search = async (target: string, qs: string) => {
+      const r = await fetch(`${BASE}/api/vfs/${target}/search?${qs}`);
+      return { status: r.status, body: await r.json() };
+    };
+
+    // An empty query is a directory listing wearing a search's clothes.
+    const empty = await search('pc', `q=&path=${encodeURIComponent('/')}`);
+    assert.equal(empty.status, 400, 'an empty query is a 400, not every file on the drive');
+    assert.match(String(empty.body.error), /something to look for/i);
+
+    // Sprint_Tasks.txt lives in /Desktop, so a one-folder search from the root must NOT find it.
+    const shallow = await search('pc', `q=sprint&path=${encodeURIComponent('/')}`);
+    assert.equal(shallow.status, 200);
+    assert.equal(shallow.body.recursive, false);
+    assert.equal(shallow.body.foldersWalked, 1, 'one folder means one folder walked');
+    assert.equal(shallow.body.matched, 0, 'and a file in a subfolder is not reported as a match in this one');
+
+    const deep = await search('pc', `q=sprint&path=${encodeURIComponent('/')}&recursive=1`);
+    assert.equal(deep.status, 200);
+    assert.equal(deep.body.recursive, true);
+    assert.ok(deep.body.foldersWalked > 1, `the tree was actually walked (${deep.body.foldersWalked} folders)`);
+    assert.equal(deep.body.matched, 1, 'and the file in the subfolder is found');
+    assert.equal(deep.body.items[0].name, 'Sprint_Tasks.txt');
+    assert.equal(deep.body.items[0].path, '/Desktop/Sprint_Tasks.txt', 'with a path the client can open directly');
+    assert.ok(deep.body.scanned >= deep.body.matched, 'and it reports how much was looked at, so "1 match" can be read against the entries scanned');
+    assert.equal(deep.body.truncated, false, 'a small tree is searched to the end and says so');
+    assert.ok(deep.body.elapsedMs >= 1, 'with a measured duration, never a hard-coded one');
+
+    // Case-insensitive, because nobody remembers the capitalisation of a filename.
+    const upper = await search('pc', `q=SPRINT&path=${encodeURIComponent('/')}&recursive=1`);
+    assert.equal(upper.body.matched, 1, 'the match is case-insensitive');
+
+    // Folders before files, matching the ordering the listings already use. Asserted structurally -
+    // every directory precedes every file - rather than as "items[0] is a directory", because the
+    // first match happens to be a folder in walk order anyway and that weaker form passed with the
+    // sort removed entirely. An assertion that cannot fail is worse than none.
+    const mixed = await search(
+      'pc',
+      `q=sibling&path=${encodeURIComponent('/Projects')}&recursive=1`
+    );
+    assert.equal(mixed.status, 200);
+    const kinds = mixed.body.items.map((i: { kind: string }) => i.kind);
+    assert.ok(
+      kinds.includes('directory') && kinds.includes('file'),
+      `this result set really does mix folders and files (${JSON.stringify(kinds)}), so the ordering is observable`
+    );
+    const lastDir = kinds.lastIndexOf('directory');
+    const firstFile = kinds.indexOf('file');
+    assert.ok(
+      lastDir < firstFile,
+      `folders come first as they do in every listing (got ${JSON.stringify(kinds)})`
+    );
+    // Within a kind, names are ordered - compared with the same collation the sort uses rather than a
+    // hard-coded list, so the assertion does not depend on how this platform orders '.' against '_'.
+    const names = mixed.body.items.map((i: { name: string }) => i.name);
+    for (let i = 1; i < names.length; i += 1) {
+      const a = mixed.body.items[i - 1];
+      const b = mixed.body.items[i];
+      if (a.kind !== b.kind) continue;
+      assert.ok(
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) <= 0,
+        `within a kind the names are ordered (${JSON.stringify(names)})`
+      );
+    }
+    assert.ok(
+      names.includes('sibling_archive'),
+      `the matching folder is in the result set, not only the files inside it (${JSON.stringify(names)})`
+    );
+
+    // The honesty case: a capped result must not pretend to have found everything.
+    const capped = await search('pc', `q=e&path=${encodeURIComponent('/')}&recursive=1&limit=1`);
+    assert.equal(capped.body.items.length, 1, 'the cap is honoured');
+    assert.ok(capped.body.matched > 1, `but "matched" still reports the truth (${capped.body.matched} matched, 1 returned)`);
+    assert.equal(
+      capped.body.truncated,
+      true,
+      'and truncated says the search stopped early - "no matches" and "no matches where I looked" are different answers'
+    );
+
+    // The phone's drive is searchable through the same contract.
+    const phone = await search('phone', `q=IMG&path=${encodeURIComponent('/DCIM/Camera')}`);
+    assert.equal(phone.status, 200);
+    assert.ok(phone.body.matched >= 2, `the phone's camera folder is searched too (${phone.body.matched} matches)`);
+
+    // A folder that does not exist gets a 404 with a sentence, not an empty result that looks like "no matches".
+    const missing = await search('pc', `q=x&path=${encodeURIComponent('/No-Such-Folder')}&recursive=1`);
+    assert.equal(missing.status, 404);
+    assert.match(String(missing.body.error), /does not exist/i);
+  }
+  console.log(
+    '✓ Search verified (one folder vs whole tree, case-insensitive, folders first, capped results admit they stopped early)'
+  );
+
   // Clean up test copy & restore clean default preview state
   await fetch(`${BASE}/api/vfs/phone/delete`, {
     method: 'POST',

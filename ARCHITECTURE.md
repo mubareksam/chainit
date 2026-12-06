@@ -1245,3 +1245,250 @@ break was caught by the assertion that names it. One negative run was itself wro
 such: disabling the in-handler body-length check changed nothing, because Node's parser rejects an
 incomplete body first. That is why §11.6b documents the check as a second line of defence and §12
 asserts the `clientError` path instead.
+
+---
+
+## 12. A Link That Is Already There: Standby Bluetooth, Two-Way Power, Autostart and Search (v3.0.0)
+
+§11 made Bluetooth carry large files. It did not make Bluetooth *present*: the engine still selected exactly one
+`activeTransportId`, and Bluetooth lost that selection to Wi‑Fi every single time — so the offline link only ever came
+up **after** the online one had already failed. Everything users experienced as “it does not connect fastly”, “it was
+not smooth”, “remove the waiting time” traced back to that one ordering: notice the loss, discover the handset, resolve
+SDP, dial, and only then move a byte.
+
+v3.0.0 inverts it. The link is held open on purpose, whether or not anything is being carried on it.
+
+*(Where this document says “§13 of the self-test” it means `app/server/selftest.ts`; the numbered sections of this
+file are §1–§12.)*
+
+### 12.1 Standby is a loop, not a preference
+
+`btStandbyLoop` (Windows) / `standbyTick` (node preview) runs beside the discovery loop and does four things on a
+4-second cadence:
+
+1. resolve the endpoint it should be holding (§12.2);
+2. send one keep-alive over it, **reusing a parked channel when the link is warm**;
+3. on an answer, persist the endpoint, mark the link warm, and fold the phone's telemetry (§12.5);
+4. on a failure, drop the channel and back off 1/2/4/8 s — **capped, never reaching 30 s** for a remembered handset.
+
+That cap is the point. The general Bluetooth sweep backs off to 30 s because re-scanning the radio is expensive and
+mostly futile; a handset this PC has already spoken to is neither, and a 30-second backoff on a remembered phone is
+indistinguishable from “Bluetooth stopped working”.
+
+A parked channel is still keep-alived. An idle RFCOMM socket is not evidence that anything is alive — the handset can
+have gone to sleep, moved out of range, or been switched off — so “warm” always means a request was answered, never
+that a socket exists.
+
+### 12.2 Resolution order, and why the source is part of the answer
+
+```
+pinned  →  persisted  →  learned  →  paired  →  none
+```
+
+| source | where it came from | what it costs to arm |
+| :--- | :--- | :--- |
+| `pinned` | the user pressed Connect on a `bt://` endpoint | nothing — one direct dial |
+| `persisted` | `settings.json` schema 3, from a previous session | nothing — one direct dial |
+| `learned` | the phone reported its own address + channel in a ping or beacon | nothing — one direct dial |
+| `paired` | Windows' paired-device list (`LUP_CONTAINERS`, no inquiry scan, no prompt) | a channel sweep, up to 12 s |
+| `none` | nothing known | — |
+
+Every published state names its `source`, because **“armed from a remembered handset” and “armed after a
+twelve-second sweep” are different features wearing the same word.** A UI that showed both as one green tick would be
+reporting the intention rather than the cost.
+
+A channel-less endpoint (`bt://AA:BB:…` with no `:n`) is passed through `withKnownChannel()` /
+`btEndpointWithKnownChannel()` before it is displayed, so the UI shows what will actually be dialled rather than a
+string that is about to be rewritten. Endpoints read from persistence are validated with `parseBtEndpoint` before they
+are trusted — a hand-edited `settings.json` must not be able to point the standby loop at garbage.
+
+The first time a `paired` handset answers, it is promoted to `persisted`. That promotion is what makes the *second*
+session start warm instead of sweeping.
+
+### 12.3 `armed` is intent, `warm` is proof
+
+Two fields, deliberately never collapsed:
+
+- `armed` — the loop believes it should be holding a link open;
+- `warm` — a keep-alive was actually answered.
+
+A standby that is armed and not warm is the common state for the first few seconds, and it is also the state a dead
+radio sits in forever. Collapsing them would report the second as the first.
+
+### 12.4 Handovers are counted, and the counting is the evidence
+
+`standby.failovers` increments when the active transport becomes `bluetooth` after having been something else.
+`standby.failoverDials` increments **only when the handover had to dial** — that is, when the standby was released,
+never armed, or not yet warm.
+
+> “Remove the waiting time” is only a claim until `failoverDials` stays at zero across handovers from a warm standby.
+
+The takeover therefore **peeks** at the parked channel (`hasParkedChannel`) instead of taking it. Consuming the
+standby's channel would leave its next keep-alive with nothing warm to reuse — putting a dial back into the one moment
+this mechanism exists to make dial-free. A handover is a change of which link carries traffic, not a request served.
+
+From a *released* standby a handover must add a dial, and does. That dial is exactly the wait the standby removes, so
+hiding it would hide the thing being measured.
+
+### 12.5 Telemetry over the standby link
+
+Battery telemetry reached the PC from two places: the UDP beacon and the ping reply. The beacon is IP-only, so over
+Bluetooth everything rested on the RFCOMM ping. The standby keep-alive **is** an RFCOMM ping, so its reply is folded
+through the same path and tagged `transport: bluetooth` — which is what makes the phone's charge, plug and temperature
+stay live with Wi‑Fi switched off, and what §13 of the self-test asserts by switching the simulated telemetry carrier
+to Bluetooth alone and requiring the percentage to survive.
+
+### 12.6 Two unanswered probes retire a link
+
+The snapshot used to drop an endpoint only when `now - lastOkMs` passed its TTL — 12 s for an IP link, 35 s for
+Bluetooth. A failed probe returned `false` and left the stale entry in place, so for up to twelve seconds the engine
+kept naming a dead Wi‑Fi link as the active transport and **every request in that window timed out**. That was the
+other half of the wait, and it was invisible: the UI said “Wi‑Fi LAN, active” while nothing answered.
+
+`PROBE_FAILURE_LIMIT = 2`. One failure is tolerated, because a single hiccup must not accumulate into a retirement
+across two otherwise-healthy probes; a success clears the count. The note reports the count — “the last 2 probes went
+unanswered” — and never guesses a cause, because a confident wrong diagnosis is worse than an honest observation.
+
+### 12.7 This PC's power, and the mirror image on the phone
+
+`GetSystemPowerStatus` on Windows, `/api/pc/status` over the wire, read at most every 5 s and refreshed on demand.
+
+Three traps, all handled explicitly:
+
+- `BatteryFlag == 128` means **no battery** — a desktop. `pcPower.known` is false and the UI says “no battery — runs
+  on mains” in words. It never draws a gauge.
+- `BatteryLifePercent == 255` means **unknown**, not 255 %. Publishing that as a percentage is how an invented number
+  reaches a screen.
+- The reading is taken **outside** `gState.mtx` in the snapshot builder, because it takes the lock itself.
+
+The phone's browser shows `powerLine` and `standbyLine` from the same reply. `known: false` produces a sentence, never
+a zero. The point of the reverse direction is that the phone is the screen in your hand when the PC's lid is shut — a
+laptop at 9 % is worth knowing before a two-hour transfer, not after it.
+
+### 12.8 Autostart: the choice and the registry are different facts
+
+```
+HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+  value: ChainIt
+  data:  "<full path to ChainIt-Windows.exe>" /startup
+```
+
+- `autostart.enabled` — what the user asked for.
+- `autostart.installed` — what the Run key actually says, **re-read after writing**.
+- `autostart.problem` — a sentence, when they disagree.
+
+Re-reading is not paranoia: a write redirected by group policy or a roaming profile can return success and change
+nothing. A toggle that disagrees with the registry while claiming otherwise is how “it did not start this morning”
+gets reported as a ChainIt bug rather than as a policy that blocked it. §15 of the self-test pins this by asserting the
+node preview refuses with **501** — an unsupported install must not report `installed: true`.
+
+At logon `/startup` creates the window **hidden**: the engine runs, the tray icon exists, the WebSocket and HTTP
+listeners are up, and nothing takes focus from whatever the user was doing. A program that opens a 1380×860 window
+every time anybody logs in is a program people uninstall; “always active” has to mean *present*, not *in the way*.
+
+### 12.9 Search: one contract, four implementations
+
+`GET /api/vfs/{pc|phone}/search?q=&path=&recursive=1&limit=` and `GET /chainit/search` on the phone. The same rules
+everywhere, because a search that behaves differently on the two ends of one link is two features:
+
+- substring match, case-insensitive, on the **name**;
+- breadth-first and iterative — a recursive walk over a deep tree can exhaust the stack, and BFS reports the matches
+  nearest the starting folder first;
+- **folders first, then case-insensitive name order**, matching every listing in the product;
+- symlinks and reparse points are never walked and never reported. A junction can point at an ancestor (an infinite
+  walk) or outside the root (an escape), and both occur on real Windows trees;
+- a folder that cannot be read is counted as truncation and skipped, not thrown. On Android that is ordinary —
+  another app's private directory, a USB volume pulled mid-walk;
+- dotfiles are skipped, as in every listing;
+- scan cap 20 000 entries, default result cap 200.
+
+The reply always states `matched`, `scanned`, `foldersWalked`, `truncated` and `elapsedMs ≥ 1`:
+
+> **“No matches” and “no matches where I looked” are different answers, and a screen that cannot tell them apart sends
+> the user hunting for a file that is there.**
+
+`matched` reports the truth even when `items` is capped, so “showing 200 of 1 412 matches” stays legible.
+
+An empty `q` is refused with **400 at both the route and the service** — an empty query matching every file is a
+directory listing wearing a search's clothes, and answering 200 with 40 000 matches would look like success.
+
+A search runs on **Enter**, not per keystroke. Over RFCOMM each query is a whole-tree walk on the same serialized
+stream a transfer uses; a walk per character typed would be both slow and rude.
+
+### 12.10 Forgetting is a control, not a reset
+
+`POST /api/settings/bluetooth-standby` with `{ "forget": true }` drops the remembered handset and reports `forgot`,
+`resolvesTo` and `parkedAfterForget`. It **redirects** the standby rather than switching the feature off — `armed`
+stays true — because “dial the wrong phone” and “stop keeping any phone warm” are different requests and only one of
+them should turn the feature off. Nothing is unpaired; Windows still knows the handset.
+
+`parkedAfterForget` is measured **inside** the mutating method, before `persistSettings()` and `broadcast()`. The
+broadcast builds a snapshot, and building a snapshot runs `maybeStandbyTick`, which can re-park a channel — so reading
+the pool afterwards measures the wrong thing.
+
+### 12.11 Sharing without opening anything
+
+`ShareToPcActivity` is themed `@android:style/Theme.NoDisplay`, `excludeFromRecents`, with an empty `taskAffinity`. It
+creates no window, resolves the shared URI(s), hands them to `SiblingDaemonService` as `ACTION_SHARE_SEND`, and
+finishes before the share sheet has closed.
+
+The daemon does the work because it outlives the activity by however long a large file takes over Bluetooth. Progress
+goes to the **ongoing notification** rather than a dialog, because the user is back in the app they shared from and a
+modal is an interruption they did not ask for. Each file is sent and reported separately, so one unreadable URI cannot
+take the batch down with it. A share grant is re-taken as a persistable permission, since the activity that held the
+original grant is already gone.
+
+Refusals are sentences: no PC reachable says so and reports how many files were *not* sent; a text-only share says
+ChainIt sends files, not text. A tap that appears to succeed and sends nothing is the worst possible failure for a
+feature whose whole promise is that you do not have to look.
+
+### 12.12 The endpoints v3.0.0 adds
+
+| Method | Path | Answers | Refuses |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/settings/bluetooth-standby` | `{armed}` → the standby block; `{forget:true}` → `forgot`, `resolvesTo`, `parkedAfterForget` | **400** when `armed` is not a boolean, with a hint naming what `true` and `false` each cost |
+| `GET` | `/api/pc/status` | `pcName`, `version`, `build`, `uptimeSec`, `power{known,pct,onAc,charging,saving,formFactor,ageMs}`, `powerNote`, `standby{...}`, `activeTransportId` | — |
+| `GET` | `/api/app/autostart` | `enabled` (the choice), `installed` (the registry, re-read), `command`, `problem`, `supported` | — |
+| `POST` | `/api/app/autostart` | writes the Run key, re-reads it, reports both | **400** with no `enabled` field; **501** where no supported place to put the key exists |
+| `GET` | `/api/vfs/{pc,phone}/search` | `query`, `root`, `recursive`, `items[]`, `matched`, `scanned`, `foldersWalked`, `truncated`, `elapsedMs` | **400** on an empty `q`; **404** when the folder is not there |
+| `GET` | `/chainit/search` (phone) | the same shape, from the handset's own storage | **400** on an empty `q`; **404** outside shared storage |
+
+`/api/state` gained `btAlwaysArmed`, `standby`, `pcPower` and `autostart`. `settings.json` is **schema 3** on both
+runtimes; a schema-2 file is migrated, and endpoints read from it are validated with `parseBtEndpoint` before they are
+trusted.
+
+New simulation knobs, so the preview can stand in for a radio it does not have: `btPairedAddress`,
+`standbyKeepaliveMs` (0 = tick on every recompute), `probeFailures`, `btListenerOpen`, `btSdpVisible`,
+`btRfcommChannel`, `phoneTelemetryTransport`.
+
+### 12.13 Contract tests
+
+§13–§16 of `app/server/selftest.ts`, all asserting **deltas** rather than absolutes because the counters are cumulative
+across sections and runs:
+
+- **§13 standby** — arming under Wi‑Fi costs one dial for many keep-alives; the endpoint reports its source; a pinned
+  channel-less endpoint is shown with its cached channel; forgetting redirects without disarming; battery telemetry
+  survives on Bluetooth alone.
+- **§14 immediate failover** — one dropped probe is tolerated, two retire the link at once, and a takeover from a warm
+  standby adds **zero** `failoverDials`.
+- **§15 PC power + autostart** — no invented percentage when `known` is false, choice and registry reported
+  separately, and an unsupported install refused with 501.
+- **§16 search** — one folder versus whole tree, case-insensitivity, folders-first ordering, and a capped result that
+  admits it stopped early.
+
+Sixteen deliberate breaks were caught by these assertions — including “never park the channel”, “take the parked
+channel on failover”, “dial anyway on takeover”, “drop the telemetry fold”, “ignore probe failures”, “condemn a link
+after one probe”, “invent an 88 % PC battery”, “claim the Run key was written”, “empty query matches everything”,
+“capped search stays quiet”, “shallow search walks the tree”, and three separate ordering breaks.
+
+Two negative results are recorded rather than dressed up as coverage: the **service-level** empty-query guard is
+unreachable behind the route's own 400 (so the sabotage proved nothing about what a client actually hits), and the
+**symlink skip** has no symlink in the seeded tree for a test to catch. Both are documented as unproven.
+
+One fixture defect was found and fixed while writing §16: the ordering assertion `items[0].kind === 'directory'`
+passed with the comparator deleted entirely, because the seeded tree was one level deep and walk order already put the
+folder first. The fixture now seeds `Projects/sibling_archive/sibling_policy_2025.json` — a folder **and** its children
+matching one query — and the assertion is within-kind `localeCompare(…, { sensitivity: 'base' }) <= 0` plus membership.
+With that fixture, deleting the comparator is caught, and reversing folders-after-files is caught.
+
+> An assertion that cannot fail is worse than no assertion, because it looks like the behaviour is covered.
