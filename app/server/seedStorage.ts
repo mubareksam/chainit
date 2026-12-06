@@ -197,6 +197,27 @@ Storage,NVMe Workspace Cache,1,79.00,Active
 `
   );
 
+  // A second level under Projects (v3.0.0), named so that one query matches the folder itself and
+  // the files inside it. The seeded tree used to be one folder deep everywhere, which made two search
+  // properties untestable: a recursive walk had nothing to descend into that a shallow walk would not
+  // also cover, and no result set ever contained a folder and a file together, so "folders first"
+  // could not be observed - an assertion about it passed whether or not the sort existed. Depth and a
+  // name that matches are what turn the ordering into a checkable claim.
+  writeIfMissing(
+    PC_DRIVE_ROOT,
+    'Projects/sibling_archive/sibling_policy_2025.json',
+    JSON.stringify(
+      {
+        note: 'superseded by ../sibling_policy.json',
+        siblingAutoConnect: true,
+        mountDriveLetter: 'Z',
+        preferredTransports: ['usb_rndis', 'wifi_lan'],
+      },
+      null,
+      2
+    )
+  );
+
   writeIfMissing(
     PC_DRIVE_ROOT,
     'Projects/sibling_policy.json',

@@ -16,6 +16,9 @@ import {
   TransportTelemetry,
   TransferProgress,
   PcVolume,
+  StandbyLink,
+  PcPower,
+  AutostartInfo,
 } from '../shared/types.js';
 import {
   computeSubtreeBytes,
@@ -24,7 +27,7 @@ import {
   listVolumes,
   resolveSafePath,
 } from './vfsService.js';
-import { BtDialStrategy, btLinkModel, parseBtEndpoint } from './btLink.js';
+import { BtDialStrategy, btLinkModel, normalizeBtLink, parseBtEndpoint } from './btLink.js';
 import { RUNTIME_ROOT } from './seedStorage.js';
 
 /**
@@ -131,6 +134,79 @@ class ChainItEngine {
   private btDialedEndpoint = '';
   /** Endpoint + radio conditions the current link was dialled under, so a change forces a re-dial. */
   private btDialedSignature = '';
+
+  /* --------------------------------------------------------------------- *
+   *  v3.0.0 - a link that is already there
+   *
+   *  Bluetooth used to be armed only as a side-effect of Wi-Fi traffic: the endpoint was learned
+   *  from a UDP beacon or a Wi-Fi ping, and the periodic "arm the native link" attempt lived inside
+   *  the beacon handler. Switching Wi-Fi off therefore removed the very mechanism that kept
+   *  Bluetooth alive, and finding the phone again meant a paired-device sweep with a cold dial and
+   *  tens of seconds of backoff. These fields are the replacement: a standby link that is dialled
+   *  and kept warm by its own loop, from an endpoint that survives a restart.
+   * --------------------------------------------------------------------- */
+
+  /** Keep a Bluetooth link warm even while a faster transport carries the traffic. Persisted. */
+  btAlwaysArmed = true;
+
+  /**
+   * The handset the standby loop dials, remembered across restarts. A cold start with Wi-Fi off has
+   * nothing else to go on: without this the first dial must re-run SDP or sweep every paired device,
+   * which is the multi-second wait this field exists to remove. Persisted in settings.json.
+   */
+  standbyEndpoint = '';
+
+  /** Consecutive unanswered probes per endpoint, so a dead link stops being reported available. */
+  private probeFailures = new Map<string, number>();
+
+  standby: StandbyLink = {
+    armed: false,
+    transportId: null,
+    endpoint: '',
+    source: 'none',
+    warm: false,
+    keepalives: 0,
+    keepaliveReplies: 0,
+    ageMs: -1,
+    consecutiveFailures: 0,
+    dials: 0,
+    failovers: 0,
+    failoverDials: 0,
+    reason: '',
+  };
+
+  /**
+   * This PC's own power state, for the phone to show (v3.0.0).
+   *
+   * The preview runs on a machine whose power state Node can read for real (`os` gives nothing, but
+   * the platform does), so this starts unknown and is only ever set by a reading that actually
+   * arrived. A desktop with no battery reports `known: false` and the phone says so, instead of
+   * drawing a gauge for a battery that does not exist.
+   */
+  pcPower: PcPower = {
+    known: false,
+    pct: 0,
+    onAc: true,
+    charging: false,
+    saving: false,
+    formFactor: 'unknown',
+    ageMs: -1,
+  };
+
+  /**
+   * Whether ChainIt starts with Windows (v3.0.0).
+   *
+   * `enabled` is the choice and `installed` is what the registry says; they are separate because a
+   * Run key that could not be written - group policy, a portable copy on a read-only volume - has to
+   * be reported as a failure rather than silently assumed. A toggle that lies is worse than no
+   * toggle, because the user stops checking it.
+   */
+  autostart: AutostartInfo = {
+    enabled: true,
+    installed: false,
+    command: '',
+    problem: 'this preview runtime cannot write the Windows Run key',
+  };
 
   /**
    * Points the link model at the handset the pinned endpoint names, using the radio conditions
@@ -422,7 +498,22 @@ class ChainItEngine {
       },
     ];
 
-    const scored = rawList.map((item) => ({
+    // A transport that has stopped answering is down now, not when its TTL expires (v3.0.0). The
+    // note is rewritten too: "No shared Wi-Fi router detected" would be a guess about the cause, and
+    // what is actually known is that the last two probes went unanswered.
+    const gated = rawList.map((item) => {
+      const failures = this.probeFailureCount(item.id);
+      if (item.available && failures >= ChainItEngine.PROBE_FAILURE_LIMIT) {
+        return {
+          ...item,
+          available: false,
+          statusNote: `the last ${failures} probes went unanswered, so this link is treated as down immediately rather than for another few seconds`,
+        };
+      }
+      return item;
+    });
+
+    const scored = gated.map((item) => ({
       ...item,
       score: this.scoreLink(item),
       isActive: false,
@@ -434,9 +525,257 @@ class ChainItEngine {
     });
   }
 
+  /**
+   * Where the standby link's endpoint comes from, in the order the native engine resolves it (v3.0.0).
+   *
+   * 1. `persisted` - the handset that answered last time, read back from settings.json. A cold start
+   *    with Wi-Fi off has nothing else to go on, and this is the difference between one warm dial and
+   *    a sweep of every paired device.
+   * 2. `learned` - an endpoint the phone reported for itself in a ping reply or a UDP beacon.
+   * 3. `paired` - enumeration of the Bluetooth stack's own cache, which costs no inquiry scan.
+   *
+   * The source is returned alongside the endpoint because "armed from a remembered handset" and
+   * "armed after a 12-second sweep" are the same state with completely different costs, and a UI that
+   * cannot tell them apart cannot explain a slow first link.
+   */
+  resolveStandbyEndpoint(): { endpoint: string; source: StandbyLink['source'] } {
+    // An address the user typed is a decision, not a suggestion - the same rule the engine already
+    // applies to a pinned link when deciding whether to promote a hotspot. It therefore outranks the
+    // handset the engine remembered on its own, which could otherwise quietly take over from an
+    // endpoint somebody chose deliberately.
+    const pinned = normalizeBtLink(this.manualPhoneEndpoint);
+    if (pinned) return { endpoint: this.withKnownChannel(pinned), source: 'pinned' };
+
+    const persisted = normalizeBtLink(this.standbyEndpoint);
+    if (persisted) return { endpoint: this.withKnownChannel(persisted), source: 'persisted' };
+
+    const learned = normalizeBtLink(btLinkModel.learnedEndpoint);
+    if (learned) return { endpoint: this.withKnownChannel(learned), source: 'learned' };
+
+    const paired = normalizeBtLink(this.environment.btPairedAddress ?? '');
+    if (paired) return { endpoint: this.withKnownChannel(paired), source: 'paired' };
+
+    return { endpoint: '', source: 'none' };
+  }
+
+  /**
+   * Fills in the RFCOMM channel for an endpoint that does not name one (v3.0.0).
+   *
+   * A user pins `bt://AA:BB:CC:DD:EE:FF` because that is the address Windows shows them; nobody knows
+   * the channel off by heart. But an endpoint reported without one implies an SDP lookup on every
+   * dial, and after the first success that lookup is not going to happen - the channel is cached. So
+   * the standby reports the endpoint it will actually dial, which is also what makes "warm" a claim
+   * the UI can show next to a concrete address instead of a vague one.
+   */
+  private withKnownChannel(endpoint: string): string {
+    const parsed = parseBtEndpoint(endpoint);
+    if (!parsed || parsed.channel > 0) return endpoint;
+    const cached = btLinkModel.cachedChannel(parsed.address);
+    return cached > 0 ? `bt://${parsed.address}:${cached}` : endpoint;
+  }
+
+  /**
+   * One keep-alive on the standby link (v3.0.0).
+   *
+   * This is the loop that makes "when the Wi-Fi goes off the connectivity stays there" true, and the
+   * reason it can: nothing here reads a UDP beacon, so it keeps running when Wi-Fi is off, when the
+   * phone is in a pocket, and when the two are on different networks entirely.
+   *
+   * A keep-alive reuses a parked channel when one is warm, which is why a link held open for an hour
+   * costs one dial and not sixty. When the far end does not answer, the channel is dropped and the
+   * next tick re-dials - with a backoff of 1/2/4/8 s that never reaches the 30 s a *forgotten* device
+   * gets, because a handset that was answering four seconds ago is not a stranger.
+   */
+  standbyTick(): void {
+    const want = this.resolveStandbyEndpoint();
+    this.standby.endpoint = want.endpoint;
+    this.standby.source = want.source;
+    this.standby.transportId = want.endpoint ? 'bluetooth' : null;
+
+    const refuse = (reason: string) => {
+      this.standby.armed = false;
+      this.standby.warm = false;
+      this.standby.reason = reason;
+      btLinkModel.clearParked();
+    };
+
+    if (!this.btAlwaysArmed) {
+      refuse(
+        'the Bluetooth standby is switched off, so taking over from Wi-Fi needs a fresh discovery and dial'
+      );
+      return;
+    }
+    if (!this.environment.bluetoothEnabled) {
+      refuse('the Bluetooth radio on this PC is off');
+      return;
+    }
+    if (!want.endpoint) {
+      refuse('no handset is remembered, learned or paired, so there is nothing to keep warm');
+      return;
+    }
+
+    this.standby.armed = true;
+    this.standby.reason = '';
+
+    // Point the link model at the handset this endpoint names, using the radio conditions from the
+    // environment, so a keep-alive is judged against the same radio a real dial would meet.
+    this.syncBtHandsetFor(want.endpoint);
+
+    const dialsBefore = btLinkModel.dials;
+    const warm = btLinkModel.takeParkedChannel(want.endpoint);
+    let answered: boolean;
+
+    if (warm) {
+      // An idle RFCOMM channel is not a proof of life on its own: the far end can have dozed, been
+      // re-paired, or walked out of range since it was parked. The keep-alive still has to be sent.
+      btLinkModel.noteReusedRequest();
+      answered = this.standbyPeerAnswers();
+    } else {
+      const res = btLinkModel.dial(want.endpoint, 2500);
+      answered = res.ok;
+      if (answered) {
+        btLinkModel.noteDialedRequest();
+        // Remember the handset that answered: this is what makes the next cold start warm.
+        if (normalizeBtLink(this.standbyEndpoint) !== res.endpoint) {
+          this.standbyEndpoint = res.endpoint;
+          this.persistSettings();
+        }
+      }
+    }
+
+    btLinkModel.noteKeepalive(answered);
+    this.standby.keepalives += 1;
+    this.standby.dials += btLinkModel.dials - dialsBefore;
+
+    if (answered) {
+      this.standby.keepaliveReplies += 1;
+      this.standby.consecutiveFailures = 0;
+      this.standby.warm = true;
+      this.standby.ageMs = 0;
+      // Park the channel again, so the next keep-alive - and any failover - needs no dial.
+      btLinkModel.parkChannel(want.endpoint);
+      // A keep-alive is first-hand evidence the handset is alive on this link. Folding it in is what
+      // keeps the phone's battery reading live over Bluetooth alone; without it the card aged out and
+      // greyed while the handset was paired, listening and answering.
+      this.markPhoneTelemetry('bluetooth');
+    } else {
+      this.standby.keepaliveReplies = this.standby.keepaliveReplies; // unchanged, and honest
+      this.standby.consecutiveFailures += 1;
+      this.standby.warm = false;
+      this.standby.ageMs = btLinkModel.lastKeepaliveMs
+        ? Date.now() - btLinkModel.lastKeepaliveMs
+        : -1;
+      btLinkModel.clearParked();
+    }
+  }
+
+  /** Milliseconds between standby keep-alives. The native loop uses the same interval. */
+  static readonly STANDBY_KEEPALIVE_MS = 4000;
+  private lastStandbyTickMs = 0;
+
+  /**
+   * Runs [standbyTick] when it is due.
+   *
+   * Rate-limited because `recomputeState` is called from `getSnapshot`, which every `/api/state` poll
+   * and every WebSocket push goes through. Without this a client refreshing the dashboard twice a
+   * second would send two keep-alives a second down a radio link whose whole purpose is to be cheap
+   * enough to hold open indefinitely.
+   */
+  maybeStandbyTick(): void {
+    const now = Date.now();
+    // 0 in tests, so every recompute sends one keep-alive and a test can watch a link stay warm.
+    const interval = this.environment.standbyKeepaliveMs ?? ChainItEngine.STANDBY_KEEPALIVE_MS;
+    if (this.lastStandbyTickMs > 0 && interval > 0 && now - this.lastStandbyTickMs < interval) {
+      // Still report how old the last answer is, so a client polling between ticks sees a live age
+      // rather than a frozen zero.
+      if (this.standby.warm && btLinkModel.lastKeepaliveMs > 0) {
+        this.standby.ageMs = now - btLinkModel.lastKeepaliveMs;
+      }
+      return;
+    }
+    this.lastStandbyTickMs = now;
+    this.standbyTick();
+  }
+
+  /**
+   * Whether the far end would answer a keep-alive right now.
+   *
+   * The preview has no radio, so this reads the simulated conditions the same way a real dial does:
+   * a listener that is open answers, one that is not does not. It is deliberately not a constant
+   * `true`, because a standby loop that can never fail cannot be tested, and the failure path - drop
+   * the channel, re-dial, back off - is the part that decides whether a walk out of range and back is
+   * smooth or a thirty-second wait.
+   */
+  private standbyPeerAnswers(): boolean {
+    if (!this.environment.bluetoothEnabled) return false;
+    if (this.environment.btListenerOpen === false) return false;
+    const want = this.resolveStandbyEndpoint().endpoint;
+    const parsed = parseBtEndpoint(want);
+    if (!parsed) return false;
+    return parsed.address === btLinkModel.handsetAddress;
+  }
+
+  /** Points the link model at one endpoint's handset, whatever the pinned endpoint says. */
+  private syncBtHandsetFor(endpoint: string): void {
+    const parsed = parseBtEndpoint(endpoint);
+    if (!parsed || !this.environment.bluetoothEnabled) {
+      btLinkModel.setHandset(null);
+      return;
+    }
+    btLinkModel.setHandset({
+      address: parsed.address,
+      listening: this.environment.btListenerOpen !== false,
+      channel: this.environment.btRfcommChannel ?? 7,
+      sdpVisible: this.environment.btSdpVisible !== false,
+    });
+  }
+
+  /**
+   * Records one probe result for a transport (v3.0.0).
+   *
+   * A transport stops being reported available after two unanswered probes rather than waiting for
+   * its TTL to expire. The old behaviour kept naming a dead Wi-Fi link as the active transport for up
+   * to twelve seconds, and every request in that window timed out - which is the "waiting time" a
+   * failover is supposed to remove. Two, not one, because a single dropped probe on a radio is
+   * ordinary and must not throw the user onto a slower link.
+   */
+  recordProbeResult(transportId: TransportId, ok: boolean): void {
+    if (ok) {
+      this.probeFailures.delete(transportId);
+      return;
+    }
+    this.probeFailures.set(transportId, (this.probeFailures.get(transportId) ?? 0) + 1);
+  }
+
+  /** Consecutive unanswered probes for one transport. */
+  probeFailureCount(transportId: TransportId): number {
+    return this.probeFailures.get(transportId) ?? 0;
+  }
+
+  /**
+   * Sets the unanswered-probe counts outright.
+   *
+   * The preview cannot make a Wi-Fi router stop answering, so this is the knob that creates the
+   * condition: a transport that is nominally up but has stopped replying. Replacing the whole map
+   * rather than patching one key keeps a test's setup readable and its teardown complete.
+   */
+  setProbeFailures(counts: Partial<Record<TransportId, number>>): void {
+    this.probeFailures.clear();
+    for (const [id, n] of Object.entries(counts)) {
+      if (typeof n === 'number' && n > 0) this.probeFailures.set(id as TransportId, n);
+    }
+  }
+
+  /** Two unanswered probes mark a transport down at once, instead of waiting out its TTL. */
+  private static readonly PROBE_FAILURE_LIMIT = 2;
+
   recomputeState(pendingBytes = 0): { promotedHotspot: boolean } {
     let promotedHotspot = false;
     const prevTransport = this.activeTransportId;
+
+    // Keep the standby link warm on the same cadence as everything else, rate-limited so a client
+    // polling /api/state ten times a second does not send ten keep-alives.
+    this.maybeStandbyTick();
 
     let transports = this.buildTransportTelemetry();
 
@@ -505,6 +844,33 @@ class ChainItEngine {
       }
       const target = transports.find((t) => t.id === this.manualTransportId);
       this.activeTransportId = target && target.available ? target.id : null;
+    }
+
+    // A takeover from a warm standby must cost no dial, because the channel is already open. That is
+    // counted rather than assumed: `failoverDials` staying at zero across a failover is the evidence
+    // that the standby did its job, and a failover that had to dial shows up here as a regression.
+    if (
+      prevTransport !== null &&
+      prevTransport !== this.activeTransportId &&
+      this.activeTransportId === 'bluetooth'
+    ) {
+      this.standby.failovers += 1;
+      const endpoint = this.standby.endpoint;
+      // A warm standby hands over an already-open channel. Anything else - the standby released, the
+      // radio asleep, the handset re-paired - has to dial, and that dial is the wait this exists to
+      // remove, so it is counted instead of being folded into "connected".
+      // Peek, do not take: the standby loop still owns that channel and its next keep-alive needs
+      // it. Taking it here would make the keep-alive dial, putting a dial back into the one moment
+      // the standby exists to make dial-free.
+      if (this.standby.armed && this.standby.warm && btLinkModel.hasParkedChannel(endpoint)) {
+        btLinkModel.noteReusedRequest();
+      } else {
+        this.standby.failoverDials += 1;
+        if (endpoint) {
+          this.syncBtHandsetFor(endpoint);
+          btLinkModel.dial(endpoint, 2500);
+        }
+      }
     }
 
     if (prevTransport !== this.activeTransportId) {
@@ -1105,7 +1471,23 @@ class ChainItEngine {
   private persistSettings(): void {
     try {
       fs.mkdirSync(RUNTIME_ROOT, { recursive: true });
-      fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ schema: 2, allowOtherDrives: this.allowOtherDrives }, null, 2));
+      fs.writeFileSync(
+        SETTINGS_FILE,
+        JSON.stringify(
+          {
+            // Schema 3 (v3.0.0) adds the two decisions that have to survive a restart: whether a
+            // standby link is held open at all, and which handset it is held open to. A remembered
+            // handset is what turns a cold start with Wi-Fi off into one warm dial instead of a sweep.
+            schema: 3,
+            allowOtherDrives: this.allowOtherDrives,
+            btAlwaysArmed: this.btAlwaysArmed,
+            standbyEndpoint: this.standbyEndpoint,
+            autostartEnabled: this.autostart.enabled,
+          },
+          null,
+          2
+        )
+      );
     } catch {
       /* ignore */
     }
@@ -1114,8 +1496,21 @@ class ChainItEngine {
   private loadPersisted(): void {
     try {
       if (fs.existsSync(SETTINGS_FILE)) {
-        const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) as { allowOtherDrives?: boolean };
+        const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) as {
+          allowOtherDrives?: boolean;
+          btAlwaysArmed?: boolean;
+          standbyEndpoint?: string;
+          autostartEnabled?: boolean;
+        };
         if (typeof parsed.allowOtherDrives === 'boolean') this.allowOtherDrives = parsed.allowOtherDrives;
+        if (typeof parsed.btAlwaysArmed === 'boolean') this.btAlwaysArmed = parsed.btAlwaysArmed;
+        if (typeof parsed.autostartEnabled === 'boolean') this.autostart.enabled = parsed.autostartEnabled;
+        // A remembered endpoint is only trusted if it still parses: a hand-edited or truncated
+        // settings file must not leave the standby loop dialling garbage forever.
+        if (typeof parsed.standbyEndpoint === 'string') {
+          const remembered = normalizeBtLink(parsed.standbyEndpoint);
+          if (remembered) this.standbyEndpoint = remembered;
+        }
       }
     } catch {
       /* a hand-edited settings file must not stop the preview */
@@ -1229,7 +1624,98 @@ class ChainItEngine {
       // A copy, not the live object: a snapshot handed to a WebSocket client must not change under
       // it while the next chunk lands.
       transferProgress: { ...this.transferProgress },
+      // v3.0.0: the link held open on purpose, this PC's own power state, and whether ChainIt starts
+      // with Windows. All three are copies for the same reason as transferProgress.
+      standby: { ...this.standby },
+      btAlwaysArmed: this.btAlwaysArmed,
+      pcPower: { ...this.pcPower },
+      autostart: { ...this.autostart },
     };
+  }
+
+  /**
+   * Switches the standby link on or off (v3.0.0).
+   *
+   * Turning it off is a real choice with a real cost, so the cost is stated in the log rather than
+   * left for the user to discover the next time Wi-Fi drops: without a warm standby, taking over means
+   * discovering the handset and dialling it, which is seconds instead of nothing.
+   */
+  setBtAlwaysArmed(armed: boolean): void {
+    if (this.btAlwaysArmed === armed) return;
+    this.btAlwaysArmed = armed;
+    if (!armed) {
+      // A link nobody is holding open must not keep reporting itself warm.
+      this.standby.armed = false;
+      this.standby.warm = false;
+      btLinkModel.clearParked();
+    }
+    this.persistSettings();
+    this.addLog(
+      'BLUETOOTH',
+      armed ? 'Bluetooth standby armed' : 'Bluetooth standby released',
+      armed
+        ? 'The RFCOMM link is now held open alongside whatever transport is carrying traffic, so a Wi-Fi drop is a takeover with no dial and no wait.'
+        : 'Nothing is holding the RFCOMM link open now. When Wi-Fi drops, ChainIt has to discover the handset and dial it before files move again - seconds, not nothing.'
+    );
+    this.broadcast('snapshot', {});
+  }
+
+  /**
+   * Forgets the handset the standby loop remembered (v3.0.0).
+   *
+   * A real control, not a test hook: re-pairing a phone, replacing one, or handing the PC to somebody
+   * else all leave a remembered address that is now wrong, and a standby loop that keeps dialling it
+   * would spend its whole budget on a handset that is not there. Forgetting drops the address, the
+   * channel learned for it and any parked channel, so the next resolution starts from the paired
+   * cache instead of from stale memory.
+   */
+  forgetStandbyEndpoint(): { forgot: string; resolvesTo: { endpoint: string; source: StandbyLink['source'] }; parkedAfterForget: number } {
+    const forgot = this.standbyEndpoint;
+    this.standbyEndpoint = '';
+    this.standby.warm = false;
+    this.standby.consecutiveFailures = 0;
+    btLinkModel.clearParked();
+    btLinkModel.learnedEndpoint = '';
+
+    // Read here, before anything can re-arm. `persistSettings` is harmless but the broadcast below
+    // hands out a snapshot, and building one runs a standby tick - which dials and parks a channel
+    // again. Counting after that would report the loop's recovery as though forgetting had failed to
+    // drop anything, and the two facts worth keeping apart are "forgetting dropped every channel" and
+    // "the loop immediately rebuilt one from the paired cache".
+    const parkedAfterForget = btLinkModel.parkedChannels;
+    const resolvesTo = this.resolveStandbyEndpoint();
+
+    this.persistSettings();
+    if (forgot) {
+      this.addLog(
+        'BLUETOOTH',
+        `Forgot the remembered handset ${forgot}`,
+        'The standby loop resolves its endpoint from the paired-device cache again. Nothing was unpaired - Windows still knows the handset, ChainIt just stopped assuming which one to dial.'
+      );
+    }
+    this.broadcast('snapshot', {});
+    return { forgot, resolvesTo, parkedAfterForget };
+  }
+
+  /**
+   * Reads this PC's own power state (v3.0.0), for the phone to show.
+   *
+   * The preview has no battery to read, so it reports what is actually true of it - a server process
+   * on mains, with no battery behind it - rather than a plausible percentage. `known` stays false and
+   * the phone says "this PC reports no battery", which is the honest mirror of the rule the phone's
+   * own telemetry already follows: a reading that never arrived is not a number.
+   */
+  readPcPower(): PcPower {
+    this.pcPower = {
+      known: false,
+      pct: 0,
+      onAc: true,
+      charging: false,
+      saving: false,
+      formFactor: 'desktop',
+      ageMs: 0,
+    };
+    return { ...this.pcPower };
   }
 }
 

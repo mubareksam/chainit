@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import { WebSocketServer } from 'ws';
@@ -18,6 +19,7 @@ import {
   parseRangeHeader,
   renameVfsItem,
   resolveSafePath,
+  searchDirectory,
   servedLetters,
   sha256FileSync,
   toVfsItem,
@@ -147,6 +149,113 @@ app.post('/api/app/update', (_req, res) => {
     message:
       'This is the browser preview of the ChainIt engine. Run releases/ChainIt-Windows.exe and use ' +
       'its "Check for update" button to replace the installed binary in place.',
+  });
+});
+
+// --- v3.0.0: the standby link, this PC's power, starting with Windows, and search ---
+
+/**
+ * Switches the Bluetooth standby on or off.
+ *
+ * The reply states the cost of the choice rather than just acknowledging it, because "off" is not a
+ * neutral setting: it is the difference between a Wi-Fi drop being a takeover with no dial and a
+ * Wi-Fi drop being a discovery, a dial and several seconds of nothing.
+ */
+app.post('/api/settings/bluetooth-standby', (req, res) => {
+  const body = (req.body || {}) as { armed?: unknown; forget?: unknown };
+
+  // Forgetting the remembered handset is its own action: it changes which endpoint the loop dials,
+  // not whether it dials one, so it is not expressed as a value of `armed`.
+  if (body.forget === true) {
+    // `forgetStandbyEndpoint` returns what the loop will dial next and how many channels it dropped,
+    // both read before the loop re-arms. The endpoint is the answer to the question forgetting raises
+    // - "so which phone will it try now?" - and it is the only moment the paired-cache fallback is
+    // observable, because the first successful dial remembers the handset and every later resolution
+    // reports that instead.
+    const { forgot, resolvesTo, parkedAfterForget } = engine.forgetStandbyEndpoint();
+    engine.recomputeState();
+    res.json({
+      ok: true,
+      forgot,
+      resolvesTo,
+      standby: { ...engine.standby },
+      parkedAfterForget,
+      parkedChannels: btLinkModel.parkedChannels,
+      message: forgot
+        ? `Forgot ${forgot}. The standby loop will dial ${resolvesTo.endpoint || 'nothing'} next, resolved from the ${resolvesTo.source} source.`
+        : 'No handset was remembered, so there was nothing to forget.',
+    });
+    return;
+  }
+
+  if (typeof body.armed !== 'boolean') {
+    res.status(400).json({
+      error: '"armed" must be true or false',
+      hint: 'true holds the RFCOMM link open alongside the active transport; false releases it.',
+    });
+    return;
+  }
+  engine.setBtAlwaysArmed(body.armed);
+  engine.recomputeState();
+  const st = engine.standby;
+  res.json({
+    ok: true,
+    btAlwaysArmed: engine.btAlwaysArmed,
+    standby: { ...st },
+    parkedChannels: btLinkModel.parkedChannels,
+    message: st.armed
+      ? `Bluetooth standby armed${st.warm ? ' and warm' : ''} -> ${st.endpoint}. A Wi-Fi drop now takes over with no dial.`
+      : `Bluetooth standby released: ${st.reason || 'nothing is holding the link open'}.`,
+  });
+});
+
+/**
+ * This PC's own power state, for the phone to show (v3.0.0).
+ *
+ * The mirror image of /chainit/ping's battery fields. A desktop with no battery reports
+ * `known: false` and the phone must say so instead of drawing a gauge for hardware that is not there.
+ */
+app.get('/api/pc/status', (_req, res) => {
+  const power = engine.readPcPower();
+  res.json({
+    ok: true,
+    pcName: os.hostname(),
+    version: APP_VERSION,
+    runtime: 'node-preview',
+    power,
+    powerNote: power.known
+      ? `${power.pct}% ${power.onAc ? 'on mains' : 'on battery'}`
+      : 'this PC reports no battery - a desktop, or a platform that will not say',
+    uptimeSec: Math.round(process.uptime()),
+  });
+});
+
+/**
+ * Whether ChainIt starts with Windows.
+ *
+ * GET reports both the choice and what the registry actually says. They are separate because a Run
+ * key that could not be written - group policy, a portable copy on a read-only volume - has to be
+ * reported as a failure, not silently assumed. The preview cannot write one at all, and says so.
+ */
+app.get('/api/app/autostart', (_req, res) => {
+  res.json({ ok: true, ...engine.autostart, supported: false, runtime: 'node-preview' });
+});
+
+app.post('/api/app/autostart', (req, res) => {
+  const body = (req.body || {}) as { enabled?: unknown };
+  if (typeof body.enabled !== 'boolean') {
+    res.status(400).json({ error: '"enabled" must be true or false' });
+    return;
+  }
+  engine.autostart.enabled = body.enabled;
+  res.status(501).json({
+    ok: false,
+    ...engine.autostart,
+    supported: false,
+    message:
+      'The Run key under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run is written by ' +
+      'ChainIt-Windows.exe. This browser preview has no registry to write, so the choice is recorded ' +
+      'but nothing is installed - which is exactly why "enabled" and "installed" are separate fields.',
   });
 });
 
@@ -283,7 +392,13 @@ app.post('/api/bluetooth/learn', (req, res) => {
 app.post('/api/environment/update', (req, res) => {
   const patch = req.body || {};
   const prevEnv = { ...engine.environment };
-  Object.assign(engine.environment, patch);
+  // Probe-failure counts drive a Map inside the engine, not a field on the environment, so they are
+  // applied rather than copied: assigning the object alone would leave the transport gating unchanged.
+  const { probeFailures, ...envPatch } = patch as { probeFailures?: Record<string, number> };
+  Object.assign(engine.environment, envPatch);
+  if (probeFailures && typeof probeFailures === 'object') {
+    engine.setProbeFailures(probeFailures as Partial<Record<TransportId, number>>);
+  }
 
   // Bluetooth conditions changing under a pinned link is exactly when the native engine re-dials:
   // the listener closed, the radio was toggled, the channel moved. Do it here, once, deliberately.
@@ -452,6 +567,51 @@ app.get('/api/vfs/:target/list', (req, res) => {
     res.json(listing);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to list directory' });
+  }
+});
+
+/**
+ * Finds files by name, in one folder or recursively (v3.0.0).
+ *
+ * `q` is required and an empty one is a 400 rather than a listing of everything: a search that
+ * matches every entry reports a match count nobody asked for and hides the fact that no query was
+ * given. `recursive=1` walks subfolders, bounded by a scan cap, and the reply always says how much
+ * was searched and whether it stopped early - "no matches" and "no matches in the part I looked at"
+ * are different answers.
+ */
+app.get('/api/vfs/:target/search', (req, res) => {
+  try {
+    const target = parseDriveTarget(req.params.target);
+    if (target === 'phone') {
+      const access = engine.canAccessPhoneVfsWithoutTouch();
+      if (!access.ok) {
+        res.status(503).json({ error: access.reason, lockedByPolicy: true });
+        return;
+      }
+    }
+    const q = req.query.q === undefined ? '' : String(req.query.q);
+    if (!q.trim()) {
+      res.status(400).json({
+        error: 'A search needs something to look for.',
+        hint: 'Pass q=<text>. An empty query is a directory listing, not a search.',
+      });
+      return;
+    }
+    const dirPath = String(req.query.path || '/');
+    const recursive = req.query.recursive === '1' || req.query.recursive === 'true';
+    const limitRaw = Number.parseInt(String(req.query.limit ?? ''), 10);
+    const outcome = searchDirectory(target, dirPath, q, {
+      recursive,
+      limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined,
+      allowOtherDrives: engine.allowOtherDrives,
+    });
+    if (outcome.error) {
+      res.status(404).json(outcome);
+      return;
+    }
+    res.json(outcome);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Search failed' });
   }
 });
 

@@ -242,6 +242,180 @@ export function listDirectory(
   };
 }
 
+export interface SearchOptions {
+  /** Walk subfolders too. Default false - one folder, like Explorer's type-ahead. */
+  recursive?: boolean;
+  /** Most matches to return. Default 200. */
+  limit?: number;
+  allowOtherDrives?: boolean;
+}
+
+export interface SearchOutcome {
+  query: string;
+  /** Virtual path the search started from. */
+  root: string;
+  recursive: boolean;
+  items: VfsItem[];
+  /** Matches found, which can exceed `items.length` only in that items is capped. */
+  matched: number;
+  /** Entries looked at, so "3 matches" can be read as "3 matches out of 4,182 entries". */
+  scanned: number;
+  foldersWalked: number;
+  /**
+   * True when the search stopped before it had looked everywhere - the result cap or the scan cap
+   * was reached, or a folder refused to be read. This is the field that keeps a search honest:
+   * "no matches" and "no matches in the part I managed to look at" are different answers, and a UI
+   * that cannot tell them apart sends the user hunting for a file that is there.
+   */
+  truncated: boolean;
+  elapsedMs: number;
+  error?: string;
+}
+
+/**
+ * Entries a single search may look at before it gives up and says so.
+ *
+ * A whole-drive walk on a real Windows volume is millions of entries and minutes of IO, and the
+ * request has a client waiting on it. The cap makes the cost bounded and the answer honest: the
+ * result carries `truncated: true` rather than pretending to have searched everything.
+ */
+const SEARCH_SCAN_LIMIT = 20000;
+const SEARCH_DEFAULT_LIMIT = 200;
+
+/**
+ * Finds entries whose name contains the query (v3.0.0).
+ *
+ * Both engines had sorting and a type-ahead filter over the folder already open, and neither could
+ * answer "where is that file" - which is the question people actually ask a file manager. This is the
+ * shared shape of the answer: substring match, case-insensitive, folders before files, and an explicit
+ * statement of how much was searched.
+ *
+ * Two rules are not negotiable:
+ *  - symlinks are never followed. A link can point outside the drive root or back at an ancestor, and
+ *    following either turns a search into an escape or an infinite walk;
+ *  - a folder that refuses to be read (permissions, a device that vanished) is counted as truncation
+ *    and skipped, not thrown. One unreadable folder must not fail the whole search.
+ */
+export function searchDirectory(
+  target: DriveTarget,
+  dirVirtualPath: string,
+  query: string,
+  opts: SearchOptions = {}
+): SearchOutcome {
+  const started = Date.now();
+  const recursive = opts.recursive === true;
+  const limit = opts.limit && opts.limit > 0 ? Math.min(opts.limit, 1000) : SEARCH_DEFAULT_LIMIT;
+  const needle = (query || '').trim().toLowerCase();
+  const allowOtherDrives = opts.allowOtherDrives !== false;
+
+  const fail = (error: string, root: string): SearchOutcome => ({
+    query: query || '',
+    root,
+    recursive,
+    items: [],
+    matched: 0,
+    scanned: 0,
+    foldersWalked: 0,
+    truncated: false,
+    elapsedMs: Math.max(1, Date.now() - started),
+    error,
+  });
+
+  if (!needle) {
+    // An empty query matching everything is not a search result, it is a directory listing wearing a
+    // search's clothes - and it would report `matched: 4182` for a folder nobody asked about.
+    return fail('A search needs something to look for.', normalizeVirtualPath(dirVirtualPath));
+  }
+
+  const drive = target === 'pc' ? parseDrivePrefix(dirVirtualPath) : null;
+  if (drive && !servedLetters().includes(drive.letter)) {
+    return fail(
+      allowOtherDrives
+        ? `Drive ${drive.letter}: is not present on this PC.`
+        : `Access to drives other than ${servedLetters().join(', ')}: is switched off on the PC.`,
+      `/${drive.letter}:`
+    );
+  }
+
+  const { fullPath, virtualPath, rootPath } = resolveSafePath(target, dirVirtualPath);
+  if (!fs.existsSync(fullPath)) return fail(`Directory does not exist: ${virtualPath}`, virtualPath);
+  if (!fs.statSync(fullPath).isDirectory()) return fail(`Not a directory: ${virtualPath}`, virtualPath);
+
+  const items: VfsItem[] = [];
+  let matched = 0;
+  let scanned = 0;
+  let foldersWalked = 0;
+  let truncated = false;
+
+  // Breadth-first and iterative: a recursive walk over a deep tree can exhaust the stack, and
+  // breadth-first reports the matches nearest the starting folder first, which is what a person
+  // scrolling the results wants.
+  const queue: string[] = [fullPath];
+  while (queue.length > 0) {
+    const dir = queue.shift() as string;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      // Unreadable folder: the search is incomplete and must not claim otherwise.
+      truncated = true;
+      continue;
+    }
+    foldersWalked += 1;
+
+    for (const entry of entries) {
+      if (scanned >= SEARCH_SCAN_LIMIT) {
+        truncated = true;
+        break;
+      }
+      const name = entry.name;
+      if (name.startsWith('.')) continue;
+      // Never follow a link: it can leave the root or point back at an ancestor.
+      if (entry.isSymbolicLink()) continue;
+
+      scanned += 1;
+      const childFull = path.join(dir, name);
+      const isDir = entry.isDirectory();
+
+      if (name.toLowerCase().includes(needle)) {
+        matched += 1;
+        if (items.length < limit) {
+          try {
+            items.push(toVfsItem(rootPath, childFull));
+          } catch {
+            // An entry that vanished between the listing and the stat is not a search failure.
+            truncated = true;
+          }
+        } else {
+          truncated = true;
+        }
+      }
+
+      if (isDir && recursive) queue.push(childFull);
+    }
+
+    if (truncated && matched >= limit) break;
+    if (scanned >= SEARCH_SCAN_LIMIT) break;
+  }
+
+  items.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+  });
+
+  return {
+    query: query,
+    root: virtualPath,
+    recursive,
+    items,
+    matched,
+    scanned,
+    foldersWalked,
+    truncated,
+    elapsedMs: Math.max(1, Date.now() - started),
+  };
+}
+
 export function computeSubtreeBytes(fullPath: string): {
   bytes: number;
   files: number;

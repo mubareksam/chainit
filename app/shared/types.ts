@@ -93,6 +93,13 @@ export interface EnvironmentSimulation {
   /** The RFCOMM channel the simulated listener sits on. Default 7. */
   btRfcommChannel?: number;
   /**
+   * The handset this PC has paired with, as a bare MAC (v3.0.0). This is what the standby loop
+   * enumerates when nothing better is known - the equivalent of `LUP_CONTAINERS` over the Windows
+   * Bluetooth namespace, which reads the stack cache and costs no inquiry scan. Empty means no
+   * handset is paired, so the standby has nothing to arm and must say so rather than invent one.
+   */
+  btPairedAddress?: string;
+  /**
    * Transfer-engine knobs (v2.0.0). The preview has no radio and no slow link, so the chunked,
    * resumable pipeline is driven by these instead: they let a test put a real drop in the middle of
    * a real transfer and assert what the engine does about it.
@@ -106,6 +113,18 @@ export interface EnvironmentSimulation {
   transferChunkDelayMs?: number;
   btDropAfterBytes?: number;
   btFailAtBytes?: number;
+
+  /**
+   * Standby-link knobs (v3.0.0). The preview has no radio to hold open and no Wi-Fi to lose, so the
+   * standby loop is driven by these instead - the same reason the transfer knobs exist.
+   *
+   * `standbyKeepaliveMs` is the interval between keep-alives; 0 makes every state recompute send one,
+   * which is what lets a test watch a link stay warm over many ticks and count the dials it cost.
+   * `probeFailures` is how many consecutive probes of a transport went unanswered - the condition that
+   * makes a link stop being reported available at once instead of when its TTL expires.
+   */
+  standbyKeepaliveMs?: number;
+  probeFailures?: Partial<Record<TransportId, number>>;
 }
 
 /**
@@ -286,6 +305,103 @@ export interface BluetoothLinkInfo {
   learnedEndpoint?: string;
 }
 
+/**
+ * A link that is held open on purpose while a faster one carries the traffic (v3.0.0).
+ *
+ * The complaint this answers is "when the Wi-Fi goes off the connectivity does not stay there".
+ * Bluetooth used to be armed only as a side-effect of Wi-Fi traffic: the endpoint was learned from a
+ * UDP beacon or a Wi-Fi ping, and the 10 s arm attempt lived inside the beacon handler. So switching
+ * Wi-Fi off removed the very mechanism that kept Bluetooth alive, and finding the phone again meant a
+ * paired-device sweep with a 12 s cold dial and up to 30 s of backoff.
+ *
+ * A standby link is dialled and kept warm by its own loop, with no beacon involved, so the active
+ * transport can change without anything having to be discovered first. `failoverDials` is the number
+ * that makes the claim checkable: taking over from a warm standby must cost **zero** dials, because
+ * the channel was already open. A failover that had to dial is not a standby, it is a reconnection,
+ * and the seconds it takes are exactly the wait the user was complaining about.
+ */
+export interface StandbyLink {
+  /** True when the engine is holding this link open on purpose. */
+  armed: boolean;
+  /** Which transport is standing by - `bluetooth` in practice. */
+  transportId: TransportId | null;
+  /** Canonical endpoint, e.g. `bt://AA:BB:CC:DD:EE:FF:7`. Empty when nothing is remembered. */
+  endpoint: string;
+  /**
+   * Where the endpoint came from, which is also how much the resolution cost:
+   * `pinned` - the user typed this address, so it outranks everything the engine worked out;
+   * `persisted` - the handset that answered last time, read back from settings.json;
+   * `learned` - an endpoint the phone reported for itself in a ping reply or a UDP beacon;
+   * `paired` - enumeration of the Bluetooth stack's own cache, the slowest and least certain;
+   * `none` - nothing is known, so there is nothing to keep warm.
+   */
+  source: 'pinned' | 'persisted' | 'learned' | 'paired' | 'none';
+  /** True once a keep-alive reached the far end over this link. */
+  warm: boolean;
+  /** Keep-alives sent, and how many of them were answered. */
+  keepalives: number;
+  keepaliveReplies: number;
+  /** Milliseconds since the last answered keep-alive; -1 when never answered. */
+  ageMs: number;
+  /** Consecutive failed keep-alives. Drives the 1/2/4/8 s re-dial backoff. */
+  consecutiveFailures: number;
+  /** Dials this standby link has needed. A warm standby should stop adding to this. */
+  dials: number;
+  /**
+   * Times this link took over from the active transport, and the dials that takeover cost. Both are
+   * counted, not asserted: a takeover that needed a dial shows up here as a regression.
+   */
+  failovers: number;
+  failoverDials: number;
+  /** Why the standby is not armed, in words, when `armed` is false. Never empty in that case. */
+  reason: string;
+}
+
+/**
+ * This PC's own power state, so the phone can show it (v3.0.0).
+ *
+ * The mirror image of the phone's battery telemetry: the phone has always reported its charge, plug
+ * and temperature so the PC could judge whether a long session would survive, and the PC reported
+ * nothing at all - `GetSystemPowerStatus` appeared nowhere in the tree. A desktop on mains answers
+ * "always"; a laptop at 9 % does not, and the phone is the screen in your hand when the PC lid is
+ * shut, so it is the one place that needs to say so.
+ *
+ * `known` is the honest gate, exactly as `phoneBatteryKnown` is: a desktop with no battery reports
+ * `known: false` and the UI must say "this PC has no battery" instead of drawing a plausible gauge.
+ * `pct` is 255 on Windows when the platform will not say, which is why it is not used as the gate.
+ */
+export interface PcPower {
+  known: boolean;
+  pct: number;
+  /** True when running on mains. */
+  onAc: boolean;
+  /** True while charge is actually rising (Windows reports a flag, not a rate). */
+  charging: boolean;
+  /** True when Windows battery saver is engaged - transfers will be slower and may stall. */
+  saving: boolean;
+  /** `desktop` when there is no battery at all, otherwise `laptop`. */
+  formFactor: 'desktop' | 'laptop' | 'unknown';
+  /** Milliseconds since this reading was taken; -1 when never read. */
+  ageMs: number;
+}
+
+/**
+ * Whether ChainIt starts with Windows, and whether that is actually true of the registry (v3.0.0).
+ *
+ * `enabled` is the user's choice; `installed` is what the Run key says. They are separate fields
+ * because a key that could not be written (policy, permissions, a portable copy on a read-only
+ * volume) must be reported as a failure rather than silently assumed - a toggle that lies is worse
+ * than no toggle, since the user stops checking.
+ */
+export interface AutostartInfo {
+  enabled: boolean;
+  installed: boolean;
+  /** The command line in the Run key, or '' when there is none. */
+  command: string;
+  /** '' when installed and enabled agree; otherwise a sentence saying what is wrong. */
+  problem: string;
+}
+
 export interface SystemSnapshot {
   selectionMode: SelectionMode;
   manualTransportId: TransportId;
@@ -311,6 +427,14 @@ export interface SystemSnapshot {
   linkProblem?: string;
   /** The transfer in flight, or the last one's final numbers (v2.0.0). */
   transferProgress?: TransferProgress;
+  /** A link held open on purpose so a failover costs no discovery and no dial (v3.0.0). */
+  standby?: StandbyLink;
+  /** True when the engine keeps a standby link armed even while a faster transport is active. */
+  btAlwaysArmed?: boolean;
+  /** This PC's own power state, for the phone to show (v3.0.0). */
+  pcPower?: PcPower;
+  /** Whether ChainIt starts with Windows, and whether the registry agrees (v3.0.0). */
+  autostart?: AutostartInfo;
 }
 
 export interface SecurityPosture {
