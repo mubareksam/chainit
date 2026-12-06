@@ -27,6 +27,7 @@ import { api } from './api/client';
 import { LogoBadge } from './components/Brand';
 import { SortState, loadSortPref, saveSortPref } from './utils/sort';
 import { AboutView } from './components/AboutView';
+import TransferBand from './components/TransferBand';
 import { ConnectivityView } from './components/ConnectivityView';
 import { DownloadsModal } from './components/DownloadsModal';
 import { ClipboardState, DrivePane } from './components/DrivePane';
@@ -48,7 +49,7 @@ import {
 } from './utils/format';
 
 /** Kept in sync with android/app/src/main/AndroidManifest.xml and the Windows exe. */
-export const APP_VERSION = '1.9.0';
+export const APP_VERSION = '2.0.0';
 
 type MainTab = 'explorer' | 'connectivity' | 'sibling' | 'about';
 type ExplorerLayout = 'dual' | 'single_z';
@@ -151,6 +152,10 @@ export const App: React.FC = () => {
       .catch((err) => notify(err.message, 'error'));
   }, [notify]);
 
+  // Is the live socket actually open? A band frozen at "42% · 3 MB/s" after the socket dropped is a
+  // claim about the present that nothing is measuring, so the client has to know which it has.
+  const [wsOpen, setWsOpen] = useState(false);
+
   useEffect(() => {
     let ws: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -172,8 +177,12 @@ export const App: React.FC = () => {
           // ignore malformed frame
         }
       };
+      ws.onopen = () => {
+        if (!unmounted) setWsOpen(true);
+      };
       ws.onclose = () => {
         if (!unmounted) {
+          setWsOpen(false);
           retryTimer = setTimeout(connectWs, 2000);
         }
       };
@@ -187,6 +196,28 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  /**
+   * Polling fallback, and the only thing that keeps the progress band honest.
+   *
+   * The engine pushes a snapshot per chunk, throttled to 120 ms - but only over the WebSocket. If that
+   * socket drops (a proxy hiccup, the PC sleeping, the phone leaving and returning), a transfer in
+   * flight would keep rendering its last known numbers forever: a percentage and a speed that nothing
+   * is measuring any more. So while a transfer is active the client also asks, and while the socket
+   * is down it asks about everything at a slower cadence.
+   */
+  const transferBusy = !!snapshot?.transferProgress?.active;
+  useEffect(() => {
+    if (!transferBusy && wsOpen) return;
+    const every = transferBusy ? 700 : 2500;
+    const id = setInterval(() => {
+      api
+        .getState()
+        .then(setSnapshot)
+        .catch(() => undefined);
+    }, every);
+    return () => clearInterval(id);
+  }, [transferBusy, wsOpen]);
+
   const executeTransfer = useCallback(
     async (params: {
       op: 'copy' | 'move';
@@ -199,19 +230,31 @@ export const App: React.FC = () => {
         const res = await api.transfer(params);
         setSnapshot(res.snapshot);
         setRefreshToken((n) => n + 1);
+        const dest = toWindowsDisplayPath(params.toTarget, params.toDir);
+        const verb = params.op === 'move' ? 'Moved' : 'Copied';
         if (res.status === 'awaiting_approval') {
           notify(
             'Paused for confirmation because Sibling Mode is OFF. Approve in banner or re-enable Sibling Mode!',
             'info'
           );
-        } else {
+        } else if (res.status === 'failed') {
+          // Nothing landed, so nothing is claimed. The reason is the engine's own sentence, and the
+          // confirmed byte count matters: it is what the next attempt resumes from.
+          const tp = res.snapshot?.transferProgress;
+          const kept = tp && tp.bytesConfirmed > 0 ? ` ${Math.round(tp.bytesConfirmed / 1024)} KB is held, so a retry resumes.` : '';
           notify(
-            `${params.op === 'move' ? 'Moved' : 'Copied'} ${params.fromPaths.length} item(s) → ${toWindowsDisplayPath(
-              params.toTarget,
-              params.toDir
-            )}`,
-            'success'
+            `${verb} nothing — ${res.problems?.[0] || res.error || 'the transfer did not finish'}.${kept}`,
+            'error'
           );
+        } else if (res.status === 'partial') {
+          notify(
+            `${verb} ${res.itemsLanded ?? 0} of ${params.fromPaths.length} item(s) → ${dest}. Not landed: ${
+              res.problems?.join(' | ') || 'unknown'
+            }`,
+            'info'
+          );
+        } else {
+          notify(`${verb} ${params.fromPaths.length} item(s) → ${dest}`, 'success');
         }
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Transfer failed', 'error');
@@ -219,6 +262,28 @@ export const App: React.FC = () => {
     },
     [notify]
   );
+
+  /**
+   * Stops the transfer in flight.
+   *
+   * Cancelling is not discarding: the engine stops between chunks and the far end keeps what it
+   * confirmed, so the same transfer started again resumes instead of restarting. That is the whole
+   * reason a Cancel button on a long Bluetooth transfer is worth having.
+   */
+  const cancelTransfer = useCallback(async () => {
+    try {
+      const res = await api.cancelTransfer();
+      if (res.snapshot) setSnapshot(res.snapshot);
+      notify(
+        res.cancelled
+          ? 'Cancelling after the chunk in flight — what was confirmed is kept, so this transfer resumes.'
+          : res.error || 'No transfer is in flight.',
+        res.cancelled ? 'info' : 'error'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not cancel the transfer', 'error');
+    }
+  }, [notify]);
 
   const handlePasteInto = useCallback(
     async (toTarget: DriveTarget, toDir: string) => {
@@ -285,6 +350,10 @@ export const App: React.FC = () => {
           }}
           notify={notify}
         />
+        {/* The phone is one end of every transfer, so it gets the same live ledger and the same Cancel
+            button as the PC. A person standing next to the phone with 2 GB to move should not have to
+            walk back to the desktop to stop it. */}
+        <TransferBand progress={snapshot?.transferProgress} onCancel={cancelTransfer} />
         <ToastStack toasts={toasts} />
       </>
     );
@@ -773,6 +842,9 @@ export const App: React.FC = () => {
 
         {activeTab === 'about' && <AboutView snapshot={snapshot} />}
       </main>
+
+      {/* Live transfer band: real space, so it never floats over rows the user is reading */}
+      <TransferBand progress={snapshot?.transferProgress} onCancel={cancelTransfer} />
 
       {/* Bottom Live Transfer & Protocol Telemetry Strip */}
       <footer className="border-t border-slate-800/90 bg-slate-950/95 px-4 lg:px-6 py-2.5">

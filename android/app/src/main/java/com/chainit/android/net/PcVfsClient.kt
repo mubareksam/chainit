@@ -13,9 +13,12 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
+import java.security.MessageDigest
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -71,7 +74,19 @@ object PcVfsClient {
     /** Largest response held in memory (list / text / JSON answers are all far smaller). */
     private const val MAX_MEMORY_BODY = 24L * 1024 * 1024
 
-    private const val USER_AGENT = "ChainIt-Android/1.9"
+    /**
+     * How much of a PC file this phone asks for at once, and how many times it asks.
+     *
+     * These mirror the PC's own policy for the other direction. An RFCOMM link is latency-bound and
+     * drops without warning, so it gets a small piece - small enough that losing one costs a quarter
+     * of a megabyte rather than the file. Wi-Fi gets a big piece, because there the cost of a request
+     * is negligible and the cost of holding it is not.
+     */
+    private const val PULL_CHUNK_LAN = 2L * 1024 * 1024
+    private const val PULL_CHUNK_BT = 256L * 1024
+    private const val PULL_ATTEMPTS = 3
+
+    private const val USER_AGENT = "ChainIt-Android/2.0"
 
     enum class Transport(val label: String) {
         LAN("Wi-Fi"),
@@ -90,7 +105,13 @@ object PcVfsClient {
         val bytes: ByteArray,
         val transport: Transport,
         val rttMs: Long,
-        val problem: String?
+        val problem: String?,
+        /**
+         * Response headers, lower-cased. A ranged download cannot work without them: Content-Range is
+         * the only place the PC states the file's real size, and X-ChainIt-Chunk-Sha256 is the only
+         * evidence that the bytes that arrived are the bytes that were asked for.
+         */
+        val headers: Map<String, String> = emptyMap()
     ) {
         val ok: Boolean get() = status in 200..299
         val text: String get() = String(bytes, Charsets.UTF_8)
@@ -470,12 +491,66 @@ object PcVfsClient {
         return request(context, target, "POST", "/api/vfs/pc/delete", body, null, LAN_READ_MS, BT_READ_MS, null, null, null)
     }
 
-    /** One PC file → phone storage, streamed to disk with a byte count as it arrives. */
+    /**
+     * One PC file → phone storage.
+     *
+     * v2.0.0: pulled in pieces, resumed across attempts, and verified before it is allowed to become
+     * the real file.
+     *
+     * What this replaces was one request for the whole file under a single 180 s deadline. Over
+     * Bluetooth RFCOMM that deadline is the whole story: at a few hundred KB/s it caps a "successful"
+     * download at roughly 50 MB, and anything larger arrived truncated. On Wi-Fi it was worse than
+     * truncated - that path never compared the bytes it wrote with the Content-Length it was promised,
+     * so a link that dropped half-way through a video was reported to the user as *Saved*. Both ends
+     * now say what they actually got.
+     *
+     * The pieces land in `dest.chainit-part` and only replace `dest` once the whole file matches the
+     * SHA-256 the PC published for it, so a half-finished pull can never be mistaken for the file.
+     */
     fun download(
         context: Context,
         target: Target,
         path: String,
         dest: File,
+        onProgress: (Long) -> Unit
+    ): DownloadResult {
+        val baseQuery = "/api/vfs/pc/raw?path=${enc(path)}&download=1"
+        val started = System.currentTimeMillis()
+        if (pcSpeaksRanges(context, target)) {
+            val ranged = downloadRanged(context, target, dest, baseQuery, started, onProgress)
+            if (ranged != null) return ranged
+            // null: the PC claimed a version that should serve ranges and then did not. Fall through
+            // to one request for the whole file rather than failing a download that can still work.
+        }
+        return downloadWhole(context, target, dest, baseQuery, onProgress)
+    }
+
+    /**
+     * Whether the PC on the other end can serve a piece of a file.
+     *
+     * This is asked as one tiny JSON reply rather than discovered by sending a ranged GET, because
+     * discovering it that way is not safe: a PC from before v2.0.0 ignores Range and answers with the
+     * *entire* file, which this phone would have to read and discard before it knew the answer. For a
+     * 4 GB video that is 4 GB of radio traffic to learn one fact.
+     */
+    private fun pcSpeaksRanges(context: Context, target: Target): Boolean {
+        val rep = request(
+            context, target, "GET", "/api/app/version",
+            null, null, LAN_READ_MS, BT_READ_MS, null, null, null
+        )
+        if (!rep.ok) return false
+        val version = runCatching { JSONObject(rep.text).optString("version", "") }.getOrDefault("")
+        val dot = version.indexOf('.')
+        val major = (if (dot > 0) version.substring(0, dot) else version).toIntOrNull() ?: 0
+        return major >= 2
+    }
+
+    /** The single-request path, kept for a PC too old to serve ranges. */
+    private fun downloadWhole(
+        context: Context,
+        target: Target,
+        dest: File,
+        baseQuery: String,
         onProgress: (Long) -> Unit
     ): DownloadResult {
         val seen = AtomicLong(0L)
@@ -491,18 +566,244 @@ object PcVfsClient {
             }
         }
         val reply = request(
-            context, target, "GET", "/api/vfs/pc/raw?path=${enc(path)}&download=1",
-            null, null, LAN_BODY_READ_MS, BT_BODY_READ_MS, sink, null
-        ) { bytes ->
-            seen.set(bytes)
-            onProgress(bytes)
-        }
+            context, target, "GET", baseQuery,
+            null, null, LAN_BODY_READ_MS, BT_BODY_READ_MS, sink, null,
+            { bytes ->
+                seen.set(bytes)
+                onProgress(bytes)
+            }
+        )
         val written = seen.get()
         if (!reply.ok) {
             runCatching { dest.delete() }
             return DownloadResult(false, written, reply.transport, reply.message)
         }
         return DownloadResult(true, written, reply.transport, "Saved ${humanSize(written)} over ${reply.transport.label}")
+    }
+
+    /**
+     * The chunked path. Returns null only when the PC will not serve ranges after all, so the caller
+     * can fall back; every other outcome - including failure - is a real [DownloadResult].
+     */
+    private fun downloadRanged(
+        context: Context,
+        target: Target,
+        dest: File,
+        baseQuery: String,
+        started: Long,
+        onProgress: (Long) -> Unit
+    ): DownloadResult? {
+        // One byte, to learn the size and - because we ask - the digest of the whole file.
+        val probe = request(
+            context, target, "GET", baseQuery, null, null, LAN_READ_MS, BT_READ_MS, null, null, null,
+            mapOf("Range" to "bytes=0-0", "X-ChainIt-Want-File-Sha" to "1")
+        )
+        if (probe.status != 206) return null
+        val contentRange = probe.headers["content-range"] ?: return null
+        val slash = contentRange.indexOf('/')
+        if (slash < 0) return null
+        val total = contentRange.substring(slash + 1).trim().toLongOrNull() ?: return null
+        if (total <= 0L) return null // nothing to chunk; let the simple path handle it
+        val fileSha = probe.headers["x-chainit-file-sha256"].orEmpty()
+
+        if (dest.parentFile?.mkdirs() == false && dest.parentFile?.exists() != true) {
+            return DownloadResult(
+                false, 0L, probe.transport,
+                "this phone cannot write into ${dest.parent ?: "that folder"}. Grant All-files access in ChainIt's setup list, then try again."
+            )
+        }
+
+        val part = File(dest.absolutePath + ".chainit-part")
+        val sidecar = File(part.absolutePath + ".map")
+        var have = resumePoint(part, sidecar, total, fileSha)
+        if (have > 0L) onProgress(have)
+
+        val viaBt = rememberedTransport(context) == Transport.BLUETOOTH
+        val chunkBytes = if (viaBt) PULL_CHUNK_BT else PULL_CHUNK_LAN
+        var transportUsed = probe.transport
+        var why = "the link stopped answering"
+
+        try {
+            RandomAccessFile(part, "rw").use { raf ->
+                raf.seek(have)
+                while (have < total) {
+                    val len = minOf(chunkBytes, total - have)
+                    val range = "bytes=$have-${have + len - 1}"
+                    var piece: ByteArray? = null
+                    for (attempt in 1..PULL_ATTEMPTS) {
+                        val rep = request(
+                            context, target, "GET", baseQuery, null, null,
+                            LAN_BODY_READ_MS, BT_BODY_READ_MS, null, null, null,
+                            mapOf("Range" to range)
+                        )
+                        transportUsed = rep.transport
+                        // 206 and exactly the length asked for, or the piece did not arrive. A 200
+                        // here means the PC ignored the range and sent the whole file: accepting it
+                        // would append a copy of everything to the middle of the part file.
+                        if (rep.status != 206 || rep.bytes.size.toLong() != len) {
+                            why = rep.message
+                            if (attempt == PULL_ATTEMPTS) break
+                            continue
+                        }
+                        val published = rep.headers["x-chainit-chunk-sha256"].orEmpty()
+                        if (published.isNotBlank() && sha256Hex(rep.bytes) != published) {
+                            why = "a piece of ${dest.name} did not match the SHA-256 the PC published for it"
+                            piece = null
+                            break
+                        }
+                        piece = rep.bytes
+                        break
+                    }
+                    if (piece == null) {
+                        // Keep what arrived. It is real, it was verified, and the next attempt picks up
+                        // here instead of starting again - which is the entire point of the part file.
+                        writeSidecar(sidecar, total, fileSha)
+                        return DownloadResult(
+                            false, have, transportUsed,
+                            "${dest.name}: stopped after ${humanSize(have)} of ${humanSize(total)} - $why. " +
+                                "What arrived is kept, so trying again resumes."
+                        )
+                    }
+                    raf.write(piece)
+                    have += len
+                    onProgress(have)
+                    writeSidecar(sidecar, total, fileSha)
+                }
+            }
+        } catch (t: Throwable) {
+            writeSidecar(sidecar, total, fileSha)
+            return DownloadResult(
+                false, have, transportUsed,
+                "${dest.name}: this phone could not write the file to its own storage after " +
+                    "${humanSize(have)} (${t.javaClass.simpleName})"
+            )
+        }
+
+        // The whole-file gate: every piece matched its own digest, but only this proves the file they
+        // add up to is the file the PC has. Without a published digest there is nothing to compare
+        // against, and saying so beats pretending the check ran.
+        if (fileSha.isNotBlank()) {
+            val got = sha256FileWholeLocal(part)
+            if (got != fileSha) {
+                runCatching { part.delete() }
+                runCatching { sidecar.delete() }
+                return DownloadResult(
+                    false, 0L, transportUsed,
+                    "${dest.name} arrived complete but did not match the SHA-256 the PC published for " +
+                        "the whole file, so it was discarded instead of saved"
+                )
+            }
+        }
+
+        if (dest.exists()) runCatching { dest.delete() }
+        val moved = runCatching { part.renameTo(dest) }.getOrDefault(false)
+        runCatching { sidecar.delete() }
+        if (!moved) {
+            return DownloadResult(
+                false, have, transportUsed,
+                "${dest.name} was received and verified but could not be moved into place - " +
+                    "it is kept as ${part.name}"
+            )
+        }
+
+        // One row in the PC's Recent tab, with the numbers this phone measured. Sent only now, after
+        // the digest passed: a report sent with the last piece would have recorded a transfer that
+        // the verification was still free to reject.
+        val elapsed = maxOf(1L, System.currentTimeMillis() - started)
+        request(
+            context, target, "GET", "$baseQuery&complete=$total&ms=$elapsed",
+            null, null, LAN_READ_MS, BT_READ_MS, null, null, null,
+            mapOf("Range" to "bytes=0-0")
+        )
+        val how = if (fileSha.isNotBlank()) "verified against the PC's SHA-256" else "size-checked (the PC published no digest)"
+        return DownloadResult(
+            true, total, transportUsed,
+            "Saved ${humanSize(total)} over ${transportUsed.label}, $how"
+        )
+    }
+
+    /**
+     * How many bytes of a previous attempt are still good.
+     *
+     * A part file is only reusable when the sidecar says it belongs to this file at this size with
+     * this digest. Anything else - no sidecar, a different size, a different digest - means the file
+     * on the PC changed, and appending to the old bytes would build something that is neither version.
+     */
+    private fun resumePoint(part: File, sidecar: File, total: Long, fileSha: String): Long {
+        if (!part.exists() || !sidecar.exists()) {
+            runCatching { part.delete() }
+            return 0L
+        }
+        val raw = ByteArrayOutputStream()
+        runCatching {
+            FileInputStream(sidecar).use { fis ->
+                val buf = ByteArray(256)
+                while (true) {
+                    val r = fis.read(buf)
+                    if (r <= 0) break
+                    raw.write(buf, 0, r)
+                }
+            }
+        }
+        val fields = String(raw.toByteArray(), Charsets.UTF_8).split('\n')
+        val wantSha = if (fileSha.isBlank()) "-" else fileSha
+        if (fields.size < 2 || fields[0].trim() != total.toString() || fields[1].trim() != wantSha) {
+            runCatching { part.delete() }
+            runCatching { sidecar.delete() }
+            return 0L
+        }
+        val len = part.length()
+        if (len <= 0L || len > total) {
+            runCatching { part.delete() }
+            return 0L
+        }
+        return len
+    }
+
+    private fun writeSidecar(sidecar: File, total: Long, fileSha: String) {
+        runCatching {
+            FileOutputStream(sidecar).use { fos ->
+                fos.write(("$total\n" + (if (fileSha.isBlank()) "-" else fileSha) + "\n").toByteArray(Charsets.UTF_8))
+            }
+        }
+    }
+
+    private fun sha256Hex(data: ByteArray): String {
+        val digest = runCatching { MessageDigest.getInstance("SHA-256").digest(data) }.getOrNull()
+            ?: return ""
+        val hex = "0123456789abcdef"
+        val out = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            out.append(hex[(b.toInt() shr 4) and 0x0F])
+            out.append(hex[b.toInt() and 0x0F])
+        }
+        return out.toString()
+    }
+
+    /** Streams the file through the digest; it is never held in memory to be hashed. */
+    private fun sha256FileWholeLocal(file: File): String {
+        val md = runCatching { MessageDigest.getInstance("SHA-256") }.getOrNull() ?: return ""
+        val read = runCatching {
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(256 * 1024)
+                while (true) {
+                    val r = fis.read(buf)
+                    if (r <= 0) break
+                    md.update(buf, 0, r)
+                }
+            }
+        }
+        // An unreadable file has no digest. Returning "" makes the comparison fail loudly rather than
+        // passing a hash nobody computed.
+        if (read.isFailure) return ""
+        val digest = md.digest()
+        val hex = "0123456789abcdef"
+        val out = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            out.append(hex[(b.toInt() shr 4) and 0x0F])
+            out.append(hex[b.toInt() and 0x0F])
+        }
+        return out.toString()
     }
 
     /**
@@ -578,7 +879,8 @@ object PcVfsClient {
         btReadMs: Int,
         sink: BodySink?,
         onUploadProgress: ((Long, Long) -> Unit)?,
-        onDownloadProgress: ((Long) -> Unit)?
+        onDownloadProgress: ((Long) -> Unit)?,
+        extraHeaders: Map<String, String> = emptyMap()
     ): Reply {
         val key = siblingKey(context)
         var lanProblem: String? = null
@@ -602,18 +904,18 @@ object PcVfsClient {
 
         for (which in attempts) {
             if (which == "lan") {
-                val out = lanCall(context, target, method, pathAndQuery, body, bodySource, key, lanReadMs, sink, onUploadProgress, onDownloadProgress)
+                val out = lanCall(context, target, method, pathAndQuery, body, bodySource, key, lanReadMs, sink, onUploadProgress, onDownloadProgress, extraHeaders)
                 // A 4xx/5xx is an answer, not a transport failure — never re-ask over Bluetooth.
                 if (out.status > 0) {
                     rememberTransport(context, Transport.LAN)
-                    return Reply(out.status, out.body, Transport.LAN, out.rttMs, out.problem)
+                    return Reply(out.status, out.body, Transport.LAN, out.rttMs, out.problem, out.headers)
                 }
                 lanProblem = out.problem
             } else {
-                val bt = btCall(context, method, pathAndQuery, body, bodySource, key, btReadMs, sink, onUploadProgress, onDownloadProgress)
+                val bt = btCall(context, method, pathAndQuery, body, bodySource, key, btReadMs, sink, onUploadProgress, onDownloadProgress, extraHeaders)
                 if (bt.status > 0) {
                     rememberTransport(context, Transport.BLUETOOTH)
-                    return Reply(bt.status, bt.body, Transport.BLUETOOTH, bt.rttMs, bt.problem)
+                    return Reply(bt.status, bt.body, Transport.BLUETOOTH, bt.rttMs, bt.problem, bt.headers)
                 }
                 btProblem = bt.problem
             }
@@ -637,7 +939,8 @@ object PcVfsClient {
         var status: Int = 0,
         var body: ByteArray = ByteArray(0),
         var rttMs: Long = 0L,
-        var problem: String? = null
+        var problem: String? = null,
+        var headers: Map<String, String> = emptyMap()
     )
 
     private fun lanCall(
@@ -651,7 +954,8 @@ object PcVfsClient {
         readMs: Int,
         sink: BodySink?,
         onUploadProgress: ((Long, Long) -> Unit)?,
-        onDownloadProgress: ((Long) -> Unit)?
+        onDownloadProgress: ((Long) -> Unit)?,
+        extraHeaders: Map<String, String> = emptyMap()
     ): Outcome {
         val started = System.currentTimeMillis()
         var conn: HttpURLConnection? = null
@@ -665,6 +969,9 @@ object PcVfsClient {
                 setRequestProperty("X-ChainIt-Key", key)
                 setRequestProperty("Accept", "*/*")
                 setRequestProperty("User-Agent", USER_AGENT)
+                // Range and X-ChainIt-Want-File-Sha arrive here: a chunked download is just the same
+                // request many times, each asking for a different piece of the file.
+                extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
             }
 
             val payload = bodySource ?: fixedBody(body, "application/json")
@@ -687,6 +994,7 @@ object PcVfsClient {
             val out = Outcome()
             out.status = status
             out.rttMs = System.currentTimeMillis() - started
+            out.headers = protocolHeaders { name -> runCatching { conn.getHeaderField(name) }.getOrNull() }
 
             if (status !in 200..299) {
                 out.body = readMemory(conn.errorStream)
@@ -698,10 +1006,26 @@ object PcVfsClient {
                 if (stream == null) {
                     return Outcome(status = 0, problem = "This phone cannot write that file to its own storage. Grant All-files access in ChainIt's setup list, then try again.")
                 }
+                var wrote = 0L
                 try {
-                    stream.use { copyStream(conn.inputStream, it, conn.contentLengthLong) { seen, _ -> onDownloadProgress?.invoke(seen) } }
+                    stream.use {
+                        wrote = copyStream(conn.inputStream, it, conn.contentLengthLong) { seen, _ ->
+                            onDownloadProgress?.invoke(seen)
+                        }
+                    }
                 } catch (t: Throwable) {
                     return Outcome(status = 0, problem = "The download stopped: ${t.javaClass.simpleName}")
+                }
+                val promised = conn.contentLengthLong
+                if (promised >= 0 && wrote < promised) {
+                    // The Wi-Fi path had no such check while the Bluetooth one below always had it, so
+                    // a link that dropped mid-file answered 200 with a truncated body and this phone
+                    // told the user the file was saved. Status 0 on purpose: that makes request() treat
+                    // it as a transport failure and try Bluetooth, which re-opens the sink and starts
+                    // clean rather than appending to the half a file already on disk.
+                    return Outcome(
+                        problem = "the Wi-Fi link closed after ${humanSize(wrote)} of ${humanSize(promised)}"
+                    )
                 }
                 return out
             }
@@ -734,8 +1058,16 @@ object PcVfsClient {
         }
     }
 
-    private fun copyStream(input: InputStream?, out: OutputStream, total: Long, onProgress: ((Long, Long) -> Unit)?) {
-        if (input == null) return
+    /**
+     * Copies a body to `out` and returns the number of bytes actually written.
+     *
+     * It used to return nothing, which is why the Wi-Fi path could not tell a complete file from a
+     * truncated one: the stream simply ended, the caller had no count to compare with Content-Length,
+     * and a 200 with half a file was reported as a successful save. A copy function that cannot say
+     * how much it copied cannot be checked.
+     */
+    private fun copyStream(input: InputStream?, out: OutputStream, total: Long, onProgress: ((Long, Long) -> Unit)?): Long {
+        if (input == null) return 0L
         val buf = ByteArray(64 * 1024)
         var seen = 0L
         while (true) {
@@ -746,6 +1078,7 @@ object PcVfsClient {
             onProgress?.invoke(seen, total)
         }
         out.flush()
+        return seen
     }
 
     private fun readMemory(stream: InputStream?): ByteArray {
@@ -782,7 +1115,8 @@ object PcVfsClient {
         readMs: Int,
         sink: BodySink?,
         onUploadProgress: ((Long, Long) -> Unit)?,
-        onDownloadProgress: ((Long) -> Unit)?
+        onDownloadProgress: ((Long) -> Unit)?,
+        extraHeaders: Map<String, String> = emptyMap()
     ): Outcome {
         if (!BluetoothRfcommTransport.hasBluetoothPermission(context)) {
             return Outcome(problem = "grant Bluetooth permission in ChainIt's setup list first")
@@ -817,7 +1151,7 @@ object PcVfsClient {
                 break
             }
             val budget = if (left < BT_CONNECT_MS) left else BT_CONNECT_MS
-            val outcome = btCallDevice(device, method, pathAndQuery, body, bodySource, key, readMs, sink, onUploadProgress, onDownloadProgress, budget)
+            val outcome = btCallDevice(device, method, pathAndQuery, body, bodySource, key, readMs, sink, onUploadProgress, onDownloadProgress, budget, extraHeaders)
             if (outcome.status > 0) {
                 // It answered: dial this one first from now on.
                 runCatching { device.address }.getOrNull()?.let { BluetoothRfcommTransport.rememberPcAddress(context, it) }
@@ -840,7 +1174,8 @@ object PcVfsClient {
         sink: BodySink?,
         onUploadProgress: ((Long, Long) -> Unit)?,
         onDownloadProgress: ((Long) -> Unit)?,
-        connectBudgetMs: Int = BT_CONNECT_MS
+        connectBudgetMs: Int = BT_CONNECT_MS,
+        extraHeaders: Map<String, String> = emptyMap()
     ): Outcome {
         val started = System.currentTimeMillis()
         var sock: BluetoothSocket? = null
@@ -906,6 +1241,7 @@ object PcVfsClient {
                 header.append("Content-Type: ").append(payload.contentType()).append("\r\n")
                 header.append("Content-Length: ").append(payloadLength).append("\r\n")
             }
+            extraHeaders.forEach { (k, v) -> header.append(k).append(": ").append(v).append("\r\n") }
             header.append("Connection: close\r\n\r\n")
             out.write(header.toString().toByteArray(Charsets.UTF_8))
             if (payload != null) copyBody(payload, out, payloadLength, onUploadProgress)
@@ -918,6 +1254,7 @@ object PcVfsClient {
 
             var contentLength = -1L
             var chunked = false
+            val hdrs = HashMap<String, String>()
             while (true) {
                 val line = source.readLine() ?: break
                 if (line.isEmpty()) break
@@ -925,6 +1262,7 @@ object PcVfsClient {
                 if (colon <= 0) continue
                 val name = line.substring(0, colon).trim().lowercase()
                 val value = line.substring(colon + 1).trim()
+                hdrs[name] = value
                 if (name == "content-length") {
                     val parsed = value.toLongOrNull()
                     if (parsed != null) contentLength = parsed
@@ -935,6 +1273,7 @@ object PcVfsClient {
             val outcome = Outcome()
             outcome.status = status
             outcome.rttMs = System.currentTimeMillis() - started
+            outcome.headers = hdrs
 
             if (status in 200..299 && sink != null) {
                 val stream = sink.open()
@@ -974,6 +1313,22 @@ object PcVfsClient {
         val parts = statusLine.split(' ')
         if (parts.size < 2) return 0
         return parts[1].toIntOrNull() ?: 0
+    }
+
+    /**
+     * The response headers a ranged transfer depends on, lower-cased like every other header map here.
+     * Only these are kept: a Wi-Fi reply can carry dozens, and none of the others change a decision.
+     */
+    private fun protocolHeaders(get: (String) -> String?): Map<String, String> {
+        val out = HashMap<String, String>()
+        for (name in arrayOf(
+            "content-range", "content-length", "accept-ranges",
+            "x-chainit-chunk-sha256", "x-chainit-file-sha256"
+        )) {
+            val v = get(name)
+            if (v != null && v.isNotBlank()) out[name] = v.trim()
+        }
+        return out
     }
 
     /** Reads exactly one HTTP body: fixed length, chunked, or until the PC closes the link. */
@@ -1104,6 +1459,17 @@ object PcVfsClient {
     }
 
     /** Byte count formatted the way the Windows file manager formats it. */
+    /**
+     * "42.0 MB of 1.4 GB" - or just "42.0 MB" when the total is not known.
+     *
+     * A byte count on its own tells nobody whether a transfer is nearly finished or has barely
+     * started. The total here comes from the PC's own listing, so it is a measured number; when the
+     * PC did not report one, the fraction is left out rather than divided by zero or by a guess.
+     */
+    fun progressOf(bytes: Long, total: Long): String =
+        if (total > 0L && bytes <= total) "${humanSize(bytes)} of ${humanSize(total)} (${(bytes * 100L) / total}%)"
+        else humanSize(bytes)
+
     fun humanSize(bytes: Long): String {
         if (bytes < 0) return "—"
         if (bytes == 0L) return "0 B"

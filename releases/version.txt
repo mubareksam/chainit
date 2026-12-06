@@ -2,21 +2,21 @@
 #   windows/src/chainit_win_main.cpp  (performAppUpdate: version + exe_sha256)
 #   android/.../update/UpdateManager.kt (versionCode inside the APK itself)
 # Regenerate with: python3 scripts/publish_release_manifest.py
-version=1.9.0
+version=2.0.0
 channel=stable
-released=2026-11-18
+released=2026-12-06
 
 exe=ChainIt-Windows.exe
-exe_sha256=1bcb8e503b71d059c51c7d5ef064017a29c40474c48e70894f702691b959d1e9
-exe_bytes=1661440
+exe_sha256=45310356a2c12eb8cf1c38d8a434f15e81a8d45b20671f5fc055617a258ffe91
+exe_bytes=1735680
 
 apk=ChainIt-Android.apk
-apk_sha256=e3f84ca4b4ca90ad09957e9a9f3165fc81b51c61e7e137656f66644911121d38
-apk_bytes=967012
-apk_version_code=10
+apk_sha256=045ce8212c1ac1a70ae7c12c5f60e4c82bd8b30800a99e936cea5d7f86217dcd
+apk_bytes=741732
+apk_version_code=11
 
-setup=ChainIt-Setup-1.9.0.exe
-setup_sha256=0457a0929d29c1257a960690aa99819114678a7c22f315f205c9fd297e6d1da0
-setup_bytes=1983028
+setup=ChainIt-Setup-2.0.0.exe
+setup_sha256=6e40736d8f5b1e518d533ddc35c0177ff0c8beb0f2ae4b1ba7fdac1870f67394
+setup_bytes=2057268
 setup_silent_flag=/S
 setup_uninstall_flag=/uninstall

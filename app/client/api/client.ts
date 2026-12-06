@@ -7,8 +7,26 @@ import {
   SystemSnapshot,
   TransferRecord,
   TransportId,
+  TransferProgress,
   VfsItem,
 } from '../../shared/types';
+
+/**
+ * What `/api/vfs/transfer` answers from v2.0.0 on.
+ *
+ * `status` is a verdict, not a formality: `partial` means some items landed and `problems` names the
+ * ones that did not, and `failed` means nothing landed and nothing was recorded in history. A 502
+ * carrying that body is more useful than a thrown "Request failed", so the caller parses it either way.
+ */
+export interface TransferOutcome {
+  status: 'completed' | 'partial' | 'failed' | 'awaiting_approval';
+  snapshot: SystemSnapshot;
+  transfer?: TransferRecord;
+  problems?: string[];
+  movedBytes?: number;
+  itemsLanded?: number;
+  error?: string;
+}
 
 /** What `/api/vfs/:target/list` answers from v1.7.0 on: rows plus the volumes they live on. */
 export interface VfsListing {
@@ -135,12 +153,27 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
-    }).then((r) =>
-      parseJsonOrThrow<{
-        status: 'completed' | 'awaiting_approval';
+    }).then(async (r) => {
+      const data = (await r.json().catch(() => ({}))) as TransferOutcome & { error?: string };
+      // A 502 here is the engine's verdict, not a broken request: the body says what did not land and
+      // why. Only a response with no verdict at all is treated as an error to throw.
+      if (!r.ok && !data?.status) throw new Error(data?.error || `Request failed (${r.status})`);
+      return data;
+    }),
+
+  /** Stops the transfer in flight. What the far end confirmed is kept, so a retry resumes. */
+  cancelTransfer: () =>
+    fetch('/api/transfer/cancel', { method: 'POST' }).then(async (r) => {
+      const data = (await r.json().catch(() => ({}))) as {
+        ok: boolean;
+        cancelled: boolean;
+        error?: string;
+        transferProgress?: TransferProgress;
         snapshot: SystemSnapshot;
-      }>(r)
-    ),
+      };
+      if (!r.ok && !data?.snapshot) throw new Error(data?.error || `Request failed (${r.status})`);
+      return data;
+    }),
 
   mkdir: (target: DriveTarget, parentDir: string, name: string) =>
     fetch(`/api/vfs/${target}/mkdir`, {

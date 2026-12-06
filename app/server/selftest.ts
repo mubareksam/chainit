@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 
 const BASE = `http://127.0.0.1:${process.env.PORT || 4173}`;
 
@@ -76,7 +77,12 @@ async function run() {
   ).json();
   assert.equal(offlineBleState.activeTransportId, 'bluetooth');
 
-  const transferBoost = await (
+  // A transfer big enough to be worth a boost gets one; a transfer that is not, does not. The boost
+  // used to fire for *any* cross-device transfer because the engine measured it as
+  // `Math.max(bytes, 512 KB)` - so this 1 KB text file was promoted as "a large transfer (512 KB)",
+  // a sentence in the log that described a file which does not exist. The threshold is now the
+  // measured size, and both sides of it are asserted.
+  const tinyBoost = await (
     await fetch(`${BASE}/api/vfs/transfer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -89,9 +95,62 @@ async function run() {
       }),
     })
   ).json();
+  assert.equal(tinyBoost.status, 'completed');
+  assert.equal(
+    tinyBoost.snapshot.activeTransportId,
+    'bluetooth',
+    'a 1 KB file does not justify spinning up a hotspot: the link stays the one that was chosen'
+  );
+  assert.ok(
+    !(tinyBoost.snapshot.logs || []).some(
+      (l: { summary?: string }) => /Hotspot Auto-Promotion/i.test(l.summary || '')
+    ),
+    'and the log does not claim a large transfer that was not large'
+  );
+
+  // 300 KB of real bytes, so the promotion threshold (256 KB) is crossed by measurement.
+  const boostProbe = Buffer.alloc(300 * 1024, 0x37);
+  const boostUp = await fetch(
+    `${BASE}/api/vfs/pc/upload?dir=${encodeURIComponent('/Desktop')}&filename=hotspot-boost-probe.bin`,
+    { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: boostProbe }
+  );
+  assert.equal(boostUp.status, 200, 'the boost probe was created on the PC');
+
+  const transferBoost = await (
+    await fetch(`${BASE}/api/vfs/transfer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        op: 'copy',
+        fromTarget: 'pc',
+        fromPaths: ['/Desktop/hotspot-boost-probe.bin'],
+        toTarget: 'phone',
+        toDir: '/ChainIt_Inbox',
+      }),
+    })
+  ).json();
   assert.equal(transferBoost.status, 'completed');
-  assert.equal(transferBoost.snapshot.activeTransportId, 'local_hotspot');
-  console.log('✓ Smart Transport selector (USB priority + BLE -> 5GHz Hotspot Boost) verified');
+  assert.equal(
+    transferBoost.snapshot.activeTransportId,
+    'local_hotspot',
+    'a transfer measured over the threshold does earn the 5 GHz boost'
+  );
+  assert.equal(transferBoost.transfer?.promotedHotspot, true, 'and the record says it was promoted');
+
+  // Leave no probe behind on either side.
+  await fetch(`${BASE}/api/vfs/phone/delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paths: ['/ChainIt_Inbox/hotspot-boost-probe.bin'] }),
+  });
+  await fetch(`${BASE}/api/vfs/pc/delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paths: ['/Desktop/hotspot-boost-probe.bin'] }),
+  });
+  console.log(
+    '✓ Smart Transport selector verified (USB priority, measured BLE -> 5GHz Hotspot Boost, no boost for a small file)'
+  );
 
   // 6. Native PC file browser contract.
   //    The phone's PcBrowserActivity + PcVfsClient drive the PC through exactly these calls instead
@@ -541,6 +600,385 @@ async function run() {
   }
   console.log(
     '✓ Bluetooth parity verified (offline telemetry carrier, no invented percentage, honest refusal)'
+  );
+
+  // ---------------------------------------------------------------------------------------
+  // 10. The chunked, resumable transfer pipeline (v2.0.0).
+  //
+  //    "it must work same smooth fast and functionality as the system works under wifi" - and the
+  //    transport that has to hold up is the one with no internet behind it. Before this release a
+  //    Bluetooth download buffered the whole file in RAM under one deadline and a Bluetooth upload
+  //    sent it in a single request: a large file could not finish, showed no progress, and when it
+  //    failed every byte already sent was thrown away. These assertions are about the pipeline that
+  //    replaced that:
+  //      a. the chunk size and the worker count follow the transport, not a constant;
+  //      b. a link that drops mid-transfer resumes from what the far end confirmed, and the file
+  //         still lands complete, with a chunk count that matches the measured size;
+  //      c. a link that drops and never recovers is a 502 failure that records no history row;
+  //      d. a cancel stops between chunks, keeps what was confirmed, and records nothing.
+  // ---------------------------------------------------------------------------------------
+  {
+    const HANDSET = 'C4:A1:B1:70:00:0E';
+    const BT_CHUNK = 256 * 1024;
+    const LAN_CHUNK = 2 * 1024 * 1024;
+    const env = (patch: Record<string, unknown>) =>
+      fetch(`${BASE}/api/environment/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+    const state = async () => (await fetch(`${BASE}/api/state`)).json();
+    const history = async () =>
+      ((await (await fetch(`${BASE}/api/history?limit=60`)).json()).items || []) as Array<{
+        label: string;
+        bytes: number;
+        durationMs: number;
+        effectiveSpeedMBps: number;
+        status: string;
+      }>;
+    /** Creates a PC-side file of an exact size, so every byte count below is a measurement. */
+    const makePcFile = async (name: string, bytes: number) => {
+      const body = Buffer.alloc(bytes, 0x5a);
+      const res = await fetch(
+        `${BASE}/api/vfs/pc/upload?dir=${encodeURIComponent('/Documents')}&filename=${encodeURIComponent(name)}`,
+        { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body }
+      );
+      assert.equal(res.status, 200, `the ${bytes}-byte probe file was created on the PC`);
+      return `/Documents/${name}`;
+    };
+    const transfer = (fromPaths: string[], op: 'copy' | 'move' = 'copy') =>
+      fetch(`${BASE}/api/vfs/transfer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op, fromTarget: 'pc', fromPaths, toTarget: 'phone', toDir: '/Download' }),
+      });
+
+    // (a) the pipeline the snapshot advertises is the one the transport actually gets.
+    const overLan = await state();
+    assert.equal(overLan.security.chunkBytes, LAN_CHUNK, 'over an IP link the chunk is 2 MiB');
+    assert.equal(overLan.security.parallelWorkers, 4, 'and it runs four streams');
+
+    await env({
+      usbPlugged: false,
+      sharedWifiAvailable: false,
+      localHotspotActive: false,
+      onlineP2pEnabled: false,
+      bluetoothEnabled: true,
+      btListenerOpen: true,
+      btSdpVisible: true,
+      btRfcommChannel: 7,
+      btDropAfterBytes: 0,
+      btFailAtBytes: 0,
+      transferChunkDelayMs: 0,
+    });
+    const linked = await fetch(`${BASE}/api/transport/connect-ip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneIp: `bt://${HANDSET}` }),
+    });
+    assert.equal(linked.status, 200, 'Bluetooth is pinned as the only link');
+    const overBt = await state();
+    assert.equal(overBt.activeTransportId, 'bluetooth');
+    assert.equal(overBt.security.chunkBytes, BT_CHUNK, 'over RFCOMM the chunk drops to 256 KiB');
+    assert.equal(
+      overBt.security.parallelWorkers,
+      1,
+      'and RFCOMM is driven as the one serialized stream it is'
+    );
+
+    // (b) six chunks of 256 KiB, with the link dropped once in the middle of the third.
+    const SIZE = 6 * BT_CHUNK; // 1.5 MiB, exactly divisible so the chunk count is unambiguous
+    const resumeProbe = await makePcFile('resume-probe.bin', SIZE);
+    await env({ btDropAfterBytes: 600_000 });
+    const beforeResume = await history();
+    const resumed = await transfer([resumeProbe]);
+    assert.equal(resumed.status, 200, 'a transfer that survives a drop is a success');
+    const resumedBody = await resumed.json();
+    assert.equal(resumedBody.status, 'completed', 'and it says so');
+    assert.equal(resumedBody.movedBytes, SIZE, 'the bytes reported are the bytes of the file');
+
+    const tp = resumedBody.snapshot.transferProgress;
+    assert.equal(tp.chunkBytes, BT_CHUNK, 'it was driven in Bluetooth-sized chunks');
+    assert.equal(tp.chunks, SIZE / BT_CHUNK, 'one chunk landed per 256 KiB of the file - no invented count');
+    assert.ok(tp.resumes >= 1, 'the drop was recovered from, not merely survived');
+    assert.equal(tp.bytesConfirmed, SIZE, 'and the far end confirmed every byte');
+    assert.equal(tp.totalBytes, SIZE, 'against a total it measured, not a default');
+    assert.ok(
+      /resum/i.test(resumedBody.snapshot.logs?.[0]?.detail || '') || tp.resumes >= 1,
+      'the resume is visible in what the engine reports'
+    );
+
+    const afterResume = await history();
+    assert.equal(afterResume.length, beforeResume.length + 1, 'a landed transfer is recorded once');
+    const row = afterResume[0];
+    assert.equal(row.bytes, SIZE, 'with the file’s own byte count');
+    assert.ok(row.durationMs >= 1, 'and a duration that is not zero');
+    const expectedRate = Number(((row.bytes / row.durationMs) * 1000 / (1024 * 1024)).toFixed(2));
+    assert.ok(
+      Math.abs(row.effectiveSpeedMBps - expectedRate) < 0.011,
+      `the recorded rate (${row.effectiveSpeedMBps}) is reproducible from the entry's own bytes and duration (${expectedRate})`
+    );
+    assert.ok(row.effectiveSpeedMBps > 0, 'the rate is measured, never nominal and never zero');
+
+    // (c) the same file with a link that drops and does not come back.
+    const failProbe = await makePcFile('fail-probe.bin', SIZE);
+    await env({ btDropAfterBytes: 0, btFailAtBytes: 700_000 });
+    const beforeFail = await history();
+    const failed = await transfer([failProbe]);
+    assert.equal(failed.status, 502, 'a transfer where nothing landed is not a 200');
+    const failedBody = await failed.json();
+    assert.equal(failedBody.status, 'failed');
+    assert.ok(
+      Array.isArray(failedBody.problems) && failedBody.problems.length > 0 &&
+        typeof failedBody.problems[0] === 'string' && failedBody.problems[0].length > 10,
+      'and it names the cause'
+    );
+    assert.ok(/dropped/i.test(failedBody.problems[0]), 'the cause is the link, in plain words');
+    assert.equal(failedBody.movedBytes, 0, 'no bytes are claimed for a file that did not land');
+    const failedTp = failedBody.snapshot.transferProgress;
+    assert.equal(failedTp.stage, 'failed');
+    assert.ok(
+      failedTp.bytesConfirmed < failedTp.totalBytes,
+      'the ledger shows where it stopped rather than a full bar'
+    );
+    assert.equal(
+      (await history()).length,
+      beforeFail.length,
+      'nothing that did not move was recorded as having moved'
+    );
+
+    // (d) cancelling a slow transfer: it must stop between chunks and keep what was confirmed.
+    const cancelProbe = await makePcFile('cancel-probe.bin', 16 * BT_CHUNK);
+    await env({ btFailAtBytes: 0, transferChunkDelayMs: 25 });
+    const beforeCancel = await history();
+    const inFlight = transfer([cancelProbe], 'move');
+    await new Promise((r) => setTimeout(r, 140));
+    const cancelRes = await fetch(`${BASE}/api/transfer/cancel`, { method: 'POST' });
+    assert.equal(cancelRes.status, 200, 'a transfer in flight can be cancelled');
+    const cancelBody = await cancelRes.json();
+    assert.equal(cancelBody.cancelled, true);
+    const cancelled = await inFlight;
+    assert.equal(cancelled.status, 502, 'a cancelled transfer is not reported as a success');
+    const cancelledBody = await cancelled.json();
+    assert.equal(cancelledBody.status, 'failed');
+    assert.ok(/cancel/i.test(cancelledBody.problems?.[0] || ''), 'and it says it was cancelled');
+    const cancelTp = cancelledBody.snapshot.transferProgress;
+    assert.equal(cancelTp.cancelRequested, true);
+    assert.ok(cancelTp.bytesConfirmed > 0, 'it had really started before it was stopped');
+    assert.ok(
+      cancelTp.bytesConfirmed < cancelTp.totalBytes,
+      'and it stopped part-way, which is the only interesting case'
+    );
+    assert.equal(
+      cancelTp.bytesConfirmed % BT_CHUNK,
+      0,
+      'it stopped on a chunk boundary - nothing half-written was counted'
+    );
+    assert.equal(
+      (await history()).length,
+      beforeCancel.length,
+      'a cancelled transfer records no shared file'
+    );
+    const stillThere = await fetch(
+      `${BASE}/api/vfs/pc/list?path=${encodeURIComponent('/Documents')}`
+    ).then((r) => r.json());
+    assert.ok(
+      (stillThere.items || []).some((i: { name: string }) => i.name === 'cancel-probe.bin'),
+      'a cancelled move left the source alone - it is still on the PC'
+    );
+
+    // Clean the probes up and leave the preview the way the rest of the suite expects it.
+    await env({ btDropAfterBytes: 0, btFailAtBytes: 0, transferChunkDelayMs: 0 });
+    for (const p of ['/Download/resume-probe.bin', '/Download/fail-probe.bin']) {
+      await fetch(`${BASE}/api/vfs/phone/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: [p] }),
+      });
+    }
+    await fetch(`${BASE}/api/vfs/pc/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        paths: ['/Documents/resume-probe.bin', '/Documents/fail-probe.bin', '/Documents/cancel-probe.bin'],
+      }),
+    });
+    await env({
+      bluetoothEnabled: true,
+      btListenerOpen: true,
+      btSdpVisible: true,
+      sharedWifiAvailable: true,
+      phoneBatteryPct: 86,
+    });
+  }
+  console.log(
+    '✓ Chunked resumable transfers verified (transport-sized chunks, resume after a drop, honest failure, cancel keeps the source)'
+  );
+
+  // 11. The ranged pull: how the phone takes a large file off the PC without losing it
+  //
+  // Before v2.0.0 the phone asked for the whole file in one request under one 180 s deadline. Over
+  // Bluetooth that capped a "successful" save at roughly 50 MB, and on Wi-Fi a dropped link answered
+  // 200 with a truncated body that the phone reported as saved. Both ends now speak ranges, so this
+  // section pins the contract down: every piece must be exactly the bytes asked for, and a request
+  // that cannot be honoured must be refused rather than half-served.
+  {
+    const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
+
+    // A pattern that cannot survive being shifted: byte i is i % 251, so a body that starts at the
+    // wrong offset differs everywhere, not just at the ends.
+    const SIZE = 900 * 1024;
+    const probe = Buffer.alloc(SIZE);
+    for (let i = 0; i < SIZE; i += 1) probe[i] = i % 251;
+    const up = await fetch(
+      `${BASE}/api/vfs/pc/upload?dir=${encodeURIComponent('/Documents')}&filename=ranged-pull.bin`,
+      { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: probe }
+    );
+    assert.equal(up.status, 200, 'the ranged-pull probe was created on the PC');
+    const rawUrl = `${BASE}/api/vfs/pc/raw?path=${encodeURIComponent('/Documents/ranged-pull.bin')}&download=1`;
+    const pullRows = async (): Promise<number> => {
+      const h = await (await fetch(`${BASE}/api/history?limit=50`)).json();
+      return (h.items || []).filter(
+        (t: { label?: string; source?: string }) =>
+          t.label === 'ranged-pull.bin' && t.source === 'phone-download'
+      ).length;
+    };
+
+    // (a) The probe the phone sends first: one byte, to learn the size and the whole-file digest.
+    const first = await fetch(rawUrl, {
+      headers: { Range: 'bytes=0-0', 'X-ChainIt-Want-File-Sha': '1' },
+    });
+    assert.equal(first.status, 206, 'a one-byte range is answered 206, not 200');
+    assert.equal(
+      first.headers.get('content-range'),
+      `bytes 0-0/${SIZE}`,
+      'Content-Range states the real size of the file, which is how the phone learns what to expect'
+    );
+    const firstBody = Buffer.from(await first.arrayBuffer());
+    assert.equal(firstBody.length, 1, 'and sends one byte, not the whole file');
+    assert.equal(firstBody[0], probe[0], 'which is the byte that was asked for');
+    assert.equal(
+      first.headers.get('x-chainit-file-sha256'),
+      sha(probe),
+      'asked for the whole-file digest, so it is published - and it is the digest of the real file'
+    );
+    assert.equal(first.headers.get('accept-ranges'), 'bytes', 'the server advertises what it supports');
+
+    // (b) The whole file pulled in 256 KiB pieces, exactly as the phone does over RFCOMM: every piece
+    //     verified against the digest the server published for that piece, then assembled.
+    const rowsBeforePieces = await pullRows();
+    const CH = 256 * 1024;
+    const assembled = Buffer.alloc(SIZE);
+    let pieces = 0;
+    for (let off = 0; off < SIZE; off += CH) {
+      const len = Math.min(CH, SIZE - off);
+      const rep = await fetch(rawUrl, { headers: { Range: `bytes=${off}-${off + len - 1}` } });
+      assert.equal(rep.status, 206, `piece at ${off} is a partial response`);
+      assert.equal(
+        rep.headers.get('content-range'),
+        `bytes ${off}-${off + len - 1}/${SIZE}`,
+        `piece at ${off} says where it came from`
+      );
+      const body = Buffer.from(await rep.arrayBuffer());
+      assert.equal(body.length, len, `piece at ${off} is exactly the length asked for`);
+      assert.equal(
+        rep.headers.get('x-chainit-chunk-sha256'),
+        sha(body),
+        `piece at ${off} carries a digest that matches the bytes that arrived`
+      );
+      body.copy(assembled, off);
+      pieces += 1;
+    }
+    assert.equal(pieces, Math.ceil(SIZE / CH), 'one request per piece, no invented count');
+    assert.equal(
+      await pullRows(),
+      rowsBeforePieces,
+      'and not one of those pieces was recorded as a transfer of the whole file - a 4 GB pull would ' +
+        'otherwise fill the Recent tab with 2048 rows, each claiming to be the file'
+    );
+    assert.ok(assembled.equals(probe), 'the pieces add up to the file the PC has, byte for byte');
+    assert.equal(sha(assembled), sha(probe), 'and the assembled digest matches the published one');
+
+    // (c) A range past the end is refused with 416 and the real size. This is what a stale resume
+    //     looks like; answering it with an empty 206 would let the phone believe a piece landed.
+    const beyond = await fetch(rawUrl, { headers: { Range: `bytes=${SIZE + 10}-${SIZE + 99}` } });
+    assert.equal(beyond.status, 416, 'a range past the end is not satisfiable, and says so');
+    assert.equal(
+      beyond.headers.get('content-range'),
+      `bytes */${SIZE}`,
+      'and reports the size the phone should have asked within'
+    );
+
+    // (d) The suffix form means the LAST N bytes. Serving the first N for it is the kind of mistake
+    //     that passes a status-code check and corrupts a video seek.
+    const tail = await fetch(rawUrl, { headers: { Range: 'bytes=-100' } });
+    assert.equal(tail.status, 206, 'a suffix range is honoured');
+    assert.equal(
+      tail.headers.get('content-range'),
+      `bytes ${SIZE - 100}-${SIZE - 1}/${SIZE}`,
+      'and it names the end of the file, not the beginning'
+    );
+    const tailBody = Buffer.from(await tail.arrayBuffer());
+    assert.ok(tailBody.equals(probe.subarray(SIZE - 100)), 'the last 100 bytes arrive, not the first');
+
+    // (e) A multi-range request is served whole as a 200. A 206 that quietly drops every range after
+    //     the first comma would be worse than refusing: the peer would store a file with holes.
+    const multi = await fetch(rawUrl, { headers: { Range: 'bytes=0-9,20-29' } });
+    assert.equal(multi.status, 200, 'multi-range is not answered as a partial');
+    assert.equal(
+      multi.headers.get('content-range'),
+      null,
+      'and carries no Content-Range, because it is the whole file and not a piece of it'
+    );
+    const multiBody = Buffer.from(await multi.arrayBuffer());
+    assert.equal(multiBody.length, SIZE, 'so the peer gets every byte rather than a holed file');
+
+    // (f) Content-Length is stated even for a streamed reply. A client that cannot see a promised
+    //     length cannot tell a complete body from a truncated one - that missing comparison is what
+    //     let a dropped Wi-Fi link be reported as a saved file.
+    assert.equal(
+      multi.headers.get('content-length'),
+      String(SIZE),
+      'the whole-file reply promises its length, so a short body is detectable'
+    );
+
+    // (g) One transfer, one history row - with the numbers the phone measured, not one row per piece.
+    const rowsBefore = await pullRows();
+    const report = await fetch(`${rawUrl}&complete=${SIZE}&ms=4000`, {
+      headers: { Range: 'bytes=0-0' },
+    });
+    assert.equal(report.status, 206, 'the completion report is itself a one-byte ranged request');
+    const afterPull = await (await fetch(`${BASE}/api/history?limit=50`)).json();
+    const rows = (afterPull.items || []).filter(
+      (t: { label?: string; source?: string }) =>
+        t.label === 'ranged-pull.bin' && t.source === 'phone-download'
+    );
+    assert.equal(rows.length, rowsBefore + 1, 'a finished pull adds exactly one row, not one per piece');
+    const row = rows[0];
+    assert.equal(row.bytes, SIZE, 'recorded with the byte count the phone confirmed');
+    assert.equal(row.durationMs, 4000, 'and the wall time the phone measured, not the report request');
+    const implied = row.bytes / (1024 * 1024) / (row.durationMs / 1000);
+    assert.ok(
+      Math.abs(row.effectiveSpeedMBps - implied) < 0.011,
+      `the recorded rate is derivable from its own bytes and duration (${row.effectiveSpeedMBps} vs ${implied.toFixed(3)})`
+    );
+
+    // (e) answered 200 with the entire file, which is indistinguishable from a legacy single-request
+    // save - and is one - so it is recorded. That row is why rowsBefore is 1 and not 0 here.
+    assert.equal(
+      rowsBefore,
+      1,
+      'the whole-file reply in (e) is recorded as one save, while the pieces in (b) recorded none'
+    );
+
+    await fetch(`${BASE}/api/vfs/pc/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: ['/Documents/ranged-pull.bin'] }),
+    });
+  }
+  console.log(
+    '✓ Ranged pull verified (206 pieces with matching digests, 416 past the end, suffix and multi-range honoured exactly, one history row per file)'
   );
 
   // Clean up test copy & restore clean default preview state

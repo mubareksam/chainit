@@ -980,10 +980,178 @@ static std::atomic<uint64_t> gIntegrityFailures{0};
 static const uint64_t kTransferChunkBytes = 2ull * 1024 * 1024;
 static const int kTransferWorkersLan = 4;
 
+/**
+ * Chunk size for a Bluetooth RFCOMM transfer (v2).
+ *
+ * RFCOMM is one serialized stream over a radio that runs at a small fraction of the LAN's rate.
+ * A 2 MiB chunk there is many seconds of silence with nothing on screen to show for it, and one
+ * dropped link throws the whole chunk away. 256 KiB keeps a chunk inside a second or two on a
+ * healthy link, which is what makes progress real and retries cheap.
+ */
+static const uint64_t kTransferChunkBytesBt = 256ull * 1024;
+
+/** How many times one chunk may be re-requested before the transfer is called failed. */
+static const int kChunkAttempts = 3;
+/** How many times an upload may be re-anchored to what the phone says it already holds. */
+static const int kUploadResumes = 6;
+
 static std::string sha256HexMemory(const void* data, size_t len);
 static std::string sha256HexFile(const std::wstring& path);
 
+/** The chunk size this endpoint should be driven with - the transport decides, not the file. */
+static uint64_t transferChunkBytesFor(const std::string& endpoint) {
+    return isBtEndpoint(endpoint) ? kTransferChunkBytesBt : kTransferChunkBytes;
+}
+
+/**
+ * Per-request deadline for one chunk.
+ *
+ * Scaled from the chunk size rather than fixed, because the old whole-file deadlines (60 s up,
+ * 120 s down) were really "however long the largest file we hoped to move would take" - which is
+ * why a big file over Bluetooth could only ever time out. A chunk deadline that assumes a slow but
+ * live radio is generous on Wi-Fi and still honest on RFCOMM.
+ */
+static int transferChunkTimeoutMs(const std::string& endpoint, uint64_t chunkBytes) {
+    // 32 KiB/s floor for RFCOMM (a real link does better; a dead one trips the deadline),
+    // 256 KiB/s floor for an IP transport, plus a fixed allowance for the round trip itself.
+    const uint64_t perSec = isBtEndpoint(endpoint) ? 32ull * 1024 : 256ull * 1024;
+    const uint64_t ms = (chunkBytes * 1000ull) / (perSec ? perSec : 1) + 8000ull;
+    return static_cast<int>(ms > 180000ull ? 180000ull : ms);
+}
+
 static std::atomic<bool> gRunning{true};
+
+// ---------------------------------------------------------------------------
+// Live transfer progress (v2)
+//
+// Until now a transfer was a modal gap: the worker thread went away, the UI froze on whatever it
+// had last drawn, and the only feedback was a log line written when it finished. Over Bluetooth a
+// large file is minutes long, so "nothing happened and then it was done" is not acceptable - and
+// without a byte count on screen there is no way to cancel one either.
+//
+// One transfer is live at a time in this build, so the state is a single struct behind its own
+// mutex. The painter reads it under that mutex; workers write it under the same mutex and never
+// call addLogLocked or recordTransfer while holding it (gLogMtx and gState.mtx are not recursive).
+// ---------------------------------------------------------------------------
+struct TransferProgress {
+    bool active = false;
+    std::string label;        ///< file being moved, as the user named it
+    std::string direction;    ///< "pc_to_phone" | "phone_to_pc"
+    std::string stage;        ///< "hashing" | "sending" | "receiving" | "resuming" | "verifying"
+    std::string transport;    ///< the link carrying it, e.g. "Bluetooth RFCOMM"
+    std::string endpoint;     ///< what is actually being dialled
+    uint64_t done = 0;        ///< bytes the far end has confirmed, never bytes we hoped to send
+    uint64_t total = 0;       ///< 0 when the size is genuinely unknown
+    int64_t startedMs = 0;
+    double rateMBps = 0.0;    ///< measured from this transfer's own bytes and its own clock
+    uint64_t chunks = 0;
+    uint64_t retries = 0;     ///< chunks re-sent, i.e. what the link actually cost us
+    uint64_t resumes = 0;     ///< times we re-anchored to what the far end already held
+    bool cancelRequested = false;
+    std::string note;         ///< last thing worth saying, e.g. "resumed at 41.2 MB of 96 MB"
+};
+
+static std::mutex gProgressMtx;
+static TransferProgress gProgress;
+/** Set by the UI's Cancel button; every chunk loop checks it before sending another byte. */
+static std::atomic<bool> gCancelTransfer{false};
+
+static bool progressActive() {
+    std::lock_guard<std::mutex> lk(gProgressMtx);
+    return gProgress.active;
+}
+
+static void progressBegin(const std::string& label, const std::string& direction,
+                          const std::string& transport, const std::string& endpoint, uint64_t total) {
+    std::lock_guard<std::mutex> lk(gProgressMtx);
+    gProgress = TransferProgress{};
+    gProgress.active = true;
+    gProgress.label = label;
+    gProgress.direction = direction;
+    gProgress.stage = direction == "phone_to_pc" ? "receiving" : "sending";
+    gProgress.transport = transport;
+    gProgress.endpoint = endpoint;
+    gProgress.total = total;
+    gProgress.startedMs = nowMs();
+    gCancelTransfer.store(false);
+}
+
+static void progressStage(const std::string& stage, const std::string& note = "") {
+    std::lock_guard<std::mutex> lk(gProgressMtx);
+    if (!gProgress.active) return;
+    gProgress.stage = stage;
+    if (!note.empty()) gProgress.note = note;
+}
+
+/** Called with the byte count the far end has confirmed. Recomputes the rate from real numbers. */
+static void progressAdvance(uint64_t confirmedBytes, bool chunkDone = true, bool retried = false) {
+    std::lock_guard<std::mutex> lk(gProgressMtx);
+    if (!gProgress.active) return;
+    gProgress.done = confirmedBytes;
+    if (chunkDone) gProgress.chunks++;
+    if (retried) gProgress.retries++;
+    const int64_t elapsed = nowMs() - gProgress.startedMs;
+    if (elapsed > 0) {
+        gProgress.rateMBps = static_cast<double>(confirmedBytes) * 1000.0 /
+                             static_cast<double>(elapsed) / (1024.0 * 1024.0);
+    }
+    gProgress.cancelRequested = gCancelTransfer.load();
+}
+
+static void progressResume(uint64_t confirmedBytes, const std::string& note) {
+    std::lock_guard<std::mutex> lk(gProgressMtx);
+    if (!gProgress.active) return;
+    gProgress.resumes++;
+    gProgress.done = confirmedBytes;
+    gProgress.note = note;
+    gProgress.stage = "resuming";
+}
+
+static void progressEnd() {
+    std::lock_guard<std::mutex> lk(gProgressMtx);
+    gProgress = TransferProgress{};
+}
+
+/** Short name of the link a transfer is running over, for the progress row. */
+static std::string progressTransportName(const std::string& endpoint) {
+    if (isBtEndpoint(endpoint)) return "Bluetooth RFCOMM";
+    return "Wi-Fi / LAN";
+}
+
+/** The progress block of /api/state - measured numbers only, exactly as the UI draws them. */
+static std::string progressJson() {
+    std::lock_guard<std::mutex> lk(gProgressMtx);
+    std::string out = "{\"active\":";
+    out += gProgress.active ? "true" : "false";
+    if (!gProgress.active) return out + "}";
+    char rate[32];
+    std::snprintf(rate, sizeof(rate), "%.2f", gProgress.rateMBps);
+    out += ",\"label\":\"" + jsonEscape(gProgress.label) + "\"";
+    out += ",\"direction\":\"" + jsonEscape(gProgress.direction) + "\"";
+    out += ",\"stage\":\"" + jsonEscape(gProgress.stage) + "\"";
+    out += ",\"transport\":\"" + jsonEscape(gProgress.transport) + "\"";
+    out += ",\"endpoint\":\"" + jsonEscape(gProgress.endpoint) + "\"";
+    out += ",\"bytesConfirmed\":" + std::to_string(gProgress.done);
+    out += ",\"totalBytes\":" + std::to_string(gProgress.total);
+    out += ",\"elapsedMs\":" + std::to_string(nowMs() - gProgress.startedMs);
+    out += ",\"rateMBps\":" + std::string(rate);
+    out += ",\"chunks\":" + std::to_string(gProgress.chunks);
+    out += ",\"retries\":" + std::to_string(gProgress.retries);
+    out += ",\"resumes\":" + std::to_string(gProgress.resumes);
+    out += ",\"cancelRequested\":" + std::string(gProgress.cancelRequested ? "true" : "false");
+    out += ",\"note\":\"" + jsonEscape(gProgress.note) + "\"";
+    if (gProgress.total > 0) {
+        const double pct = static_cast<double>(gProgress.done) * 100.0 / static_cast<double>(gProgress.total);
+        char pb[24];
+        std::snprintf(pb, sizeof(pb), "%.1f", pct > 100.0 ? 100.0 : pct);
+        out += ",\"percent\":" + std::string(pb);
+        const uint64_t remaining = gProgress.total > gProgress.done ? gProgress.total - gProgress.done : 0;
+        out += ",\"etaMs\":" + std::to_string(gProgress.rateMBps > 0.01
+            ? static_cast<int64_t>(static_cast<double>(remaining) / (gProgress.rateMBps * 1024.0 * 1024.0) * 1000.0)
+            : 0);
+    }
+    return out + "}";
+}
 
 // Its own mutex: log writes happen both with gState.mtx held (snapshot/UI paths)
 // and without it (long-running transfer workers), so guarding them with gState.mtx
@@ -2530,7 +2698,7 @@ static std::string buildStateSnapshotJson() {
         if (i > 0) oss << ",";
         oss << "\"" << jsonEscape(lanIps[i]) << "\"";
     }
-    oss << "],\"linkProblem\":\"" << jsonEscape(gState.phoneLinkProblem) << "\",\"security\":{\"keyAuth\":\"required\",\"lockoutAfter\":5,\"lockoutWindowSec\":60,\"lockoutCooldownSec\":30,\"integrity\":\"sha256 per chunk + whole file\",\"chunkBytes\":" << kTransferChunkBytes << ",\"parallelWorkers\":" << (isBtEndpoint(gState.activePhoneIp) ? 1 : kTransferWorkersLan) << ",\"chunksVerified\":" << gIntegrityChunksOk.load() << ",\"integrityFailures\":" << gIntegrityFailures.load() << "},\"serverPort\":" << HTTP_PORT << "}";
+    oss << "],\"linkProblem\":\"" << jsonEscape(gState.phoneLinkProblem) << "\",\"security\":{\"keyAuth\":\"required\",\"lockoutAfter\":5,\"lockoutWindowSec\":60,\"lockoutCooldownSec\":30,\"integrity\":\"sha256 per chunk + whole file\",\"chunkBytes\":" << transferChunkBytesFor(gState.activePhoneIp) << ",\"parallelWorkers\":" << (isBtEndpoint(gState.activePhoneIp) ? 1 : kTransferWorkersLan) << ",\"chunksVerified\":" << gIntegrityChunksOk.load() << ",\"integrityFailures\":" << gIntegrityFailures.load() << "},\"transferProgress\":" << progressJson() << ",\"serverPort\":" << HTTP_PORT << "}";
     return oss.str();
 }
 
@@ -3142,6 +3310,38 @@ static void bluetoothServerLoop() {
  * simply not on the phone. `bytes` here is only ever what the far end confirmed, and `problem` says
  * in one sentence why it was not more.
  */
+/**
+ * Human-readable byte count for log lines and refusal sentences (ASCII, unlike uiFormatBytes which
+ * is wide and declared further down this file - declaration order is load-bearing in a single TU).
+ */
+static std::string bytesLabel(uint64_t b) {
+    char buf[48];
+    if (b >= 1024ull * 1024 * 1024) std::snprintf(buf, sizeof(buf), "%.2f GB", b / (1024.0 * 1024 * 1024));
+    else if (b >= 1024ull * 1024) std::snprintf(buf, sizeof(buf), "%.1f MB", b / (1024.0 * 1024));
+    else if (b >= 1024ull) std::snprintf(buf, sizeof(buf), "%.0f KB", b / 1024.0);
+    else std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(b));
+    return std::string(buf);
+}
+
+/**
+ * Real size of a path: a file's own length, a folder's recursive sum, 0 when it cannot be measured.
+ *
+ * Never a guess. A default of 1024 or 4096 here is how a progress bar ends up describing a file
+ * that does not exist, and how a rate gets derived from bytes nobody counted.
+ */
+static uint64_t measurePathBytes(const fs::path& p) {
+    std::error_code ec;
+    if (fs::is_regular_file(p, ec)) return static_cast<uint64_t>(fs::file_size(p, ec));
+    if (!fs::is_directory(p, ec)) return 0;
+    uint64_t sum = 0;
+    for (auto it = fs::recursive_directory_iterator(p, fs::directory_options::skip_permission_denied, ec);
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        if (it->is_regular_file(ec)) sum += static_cast<uint64_t>(it->file_size(ec));
+    }
+    return sum;
+}
+
 struct PhoneXfer {
     uint64_t bytes = 0;      ///< bytes the far end confirmed, never the length we hoped to send
     bool ok = false;         ///< every file in this operation landed
@@ -3157,6 +3357,11 @@ static std::string describePhoneReply(int status, const std::string& endpoint) {
     if (status == 404) return "the phone has no such file (404)";
     if (status == 409) return "the phone rejected the content because its SHA-256 did not match (409)";
     if (status == 413) return "the file is too large for the phone to accept (413)";
+    // 416 is new in v2.0.0 and only chunked transfers can provoke it: this PC asked for a byte range
+    // the phone no longer has, which means the file changed underneath the transfer. Naming that is
+    // the difference between "the phone answered 416" and a sentence the user can act on.
+    if (status == 416)
+        return "the phone no longer has those bytes - the file changed on it during the transfer (416)";
     if (status == 429) return "the phone is rate-limiting this PC after repeated failures (429)";
     if (status == 507) return "the phone is out of storage space (507)";
     if (status >= 500) return "the phone's ChainIt service failed internally (" + std::to_string(status) + ")";
@@ -3171,47 +3376,52 @@ static std::string describePhoneReply(int status, const std::string& endpoint) {
     return "no answer from the phone at " + endpoint + " (is ChainIt open on it?)";
 }
 
-static PhoneXfer uploadLocalPathToPhone(const fs::path& localPath, const std::string& phoneIp,
-                                       const std::string& phoneDestDir) {
-    PhoneXfer out;
-    std::error_code ec;
-    if (fs::is_directory(localPath, ec)) {
-        std::string folderName = localPath.filename().u8string();
-        std::string mkBody = "{\"parentDir\":\"" + jsonEscape(phoneDestDir) + "\",\"name\":\"" + jsonEscape(folderName) + "\"}";
-        HttpReply mkRep = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "POST", "/chainit/mkdir", mkBody,
-                                            {{"Content-Type", "application/json"}}, 5000);
-        // A folder that already exists is not a failure. Anything else means its children have
-        // nowhere to land, so say so rather than reporting the bytes of files that went nowhere.
-        if (mkRep.status != 200 && mkRep.status != 201 && mkRep.status != 409) {
-            out.problem = "could not create the folder " + folderName + " on the phone: " +
-                          describePhoneReply(mkRep.status, phoneIp);
-            return out;
-        }
-        std::string subDest = (phoneDestDir == "/" ? "" : phoneDestDir) + "/" + folderName;
-        out.ok = true;
-        for (const auto& child : fs::directory_iterator(localPath, ec)) {
-            const PhoneXfer sub = uploadLocalPathToPhone(child.path(), phoneIp, subDest);
-            out.bytes += sub.bytes;
-            if (!sub.ok) {
-                out.ok = false;
-                if (out.problem.empty()) out.problem = sub.problem;
-            }
-        }
-        return out;
-    }
+// ---------------------------------------------------------------------------
+// PC -> phone upload, v2: chunked, resumable, progress-reporting
+//
+// What this replaces: the whole file was read into a std::string and POSTed in one request under a
+// 60 s deadline. That is three failures for the price of one - it needs RAM equal to the file, it
+// cannot report progress because there is only one step, and when the deadline trips (which any
+// large file over RFCOMM does, always) every byte already sent is thrown away and the user starts
+// again. The phone now stores each chunk at an offset it confirms, so a link that drops at 70%
+// continues at 70%.
+//
+// The phone is the authority on how many bytes it holds. Before the first chunk we ask with
+// "?resume=1"; any 409 answer carries haveBytes and we seek there. An APK too old to speak the
+// protocol answers neither, and the single-shot path below is used instead - a v2.0 PC still works
+// against a v1.x phone, it just cannot resume, and the log says so.
+// ---------------------------------------------------------------------------
 
+/** Asks the phone how many bytes of this file it already holds. -1 means it does not speak v2. */
+static int64_t phoneUploadResumePoint(const std::string& phoneIp, const std::string& destDir,
+                                      const std::string& fname, uint64_t total) {
+    const std::string url = "/chainit/upload?dir=" + urlEncode(destDir) +
+                            "&filename=" + urlEncode(fname) + "&resume=1";
+    HttpReply rep = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "POST", url, "",
+                                       {{"X-ChainIt-Chunk", "1"},
+                                        {"X-ChainIt-Total", std::to_string(total)}},
+                                       isBtEndpoint(phoneIp) ? 15000 : 6000);
+    if (rep.status != 200 || !jsonHasKey(rep.body, "haveBytes")) return -1;
+    const int64_t have = jsonExtractInt(rep.body, "haveBytes", -1);
+    return have < 0 ? 0 : have;
+}
+
+/** The single-shot upload an APK predating the chunked protocol still expects. */
+static PhoneXfer uploadWholeFileToPhone(const fs::path& localPath, const std::string& phoneIp,
+                                        const std::string& phoneDestDir, const std::string& fname,
+                                        const std::string& fileHash) {
+    PhoneXfer out;
     std::ifstream ifs(localPath, std::ios::binary);
     if (!ifs) {
-        out.problem = "cannot open " + localPath.filename().u8string() + " on this PC";
+        out.problem = "cannot open " + fname + " on this PC";
         return out;
     }
     std::ostringstream ss;
     ss << ifs.rdbuf();
     std::string data = ss.str();
 
-    std::string fname = localPath.filename().u8string();
+    progressStage("sending", "one request, no resume - the phone's APK predates chunked uploads");
     std::string url = "/chainit/upload?dir=" + urlEncode(phoneDestDir) + "&filename=" + urlEncode(fname);
-    const std::string fileHash = sha256HexFile(localPath.wstring());
     std::map<std::string, std::string> hdrs = {{"Content-Type", "application/octet-stream"}};
     if (!fileHash.empty()) hdrs["X-ChainIt-File-Sha256"] = fileHash;
     HttpReply upRep = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "POST", url, data, hdrs, 60000);
@@ -3224,7 +3434,6 @@ static PhoneXfer uploadLocalPathToPhone(const fs::path& localPath, const std::st
         out.problem = fname + ": " + why;
         return out;
     }
-
     // The phone confirmed it. Prefer the count *it* reports over the length we sent, so a truncated
     // write on the handset is recorded here as truncated instead of as a full transfer.
     out.bytes = data.size();
@@ -3232,11 +3441,251 @@ static PhoneXfer uploadLocalPathToPhone(const fs::path& localPath, const std::st
         const int64_t wrote = jsonExtractInt(upRep.body, "bytes", -1);
         if (wrote >= 0) out.bytes = static_cast<uint64_t>(wrote);
     }
+    out.verified = !fileHash.empty();
+    progressAdvance(out.bytes);
     out.ok = true;
     return out;
 }
 
-static PhoneXfer downloadPhonePathToLocal(const std::string& phoneIp, const std::string& phoneSrcPath, const fs::path& localDestDir) {
+/**
+ * Sends one file in confirmed chunks, resuming from whatever the phone already holds.
+ *
+ * `sent` is always the byte count the *phone* confirmed, never the count we wrote into a socket:
+ * that distinction is the whole reason a half-finished transfer can be continued instead of
+ * repeated, and the reason the history never records bytes that did not land.
+ */
+static PhoneXfer uploadChunkedToPhone(const fs::path& localPath, const std::string& phoneIp,
+                                      const std::string& phoneDestDir, const std::string& fname,
+                                      const std::string& fileHash, uint64_t total, uint64_t startAt) {
+    PhoneXfer out;
+    const uint64_t chunkBytes = transferChunkBytesFor(phoneIp);
+    const int chunkTimeout = transferChunkTimeoutMs(phoneIp, chunkBytes);
+    const std::string url =
+        "/chainit/upload?dir=" + urlEncode(phoneDestDir) + "&filename=" + urlEncode(fname);
+
+    std::ifstream ifs(localPath, std::ios::binary);
+    if (!ifs) {
+        out.problem = "cannot open " + fname + " on this PC";
+        return out;
+    }
+
+    uint64_t sent = startAt;
+    int resumes = 0;
+    int drops = 0;
+    int stalls = 0;
+
+    while (true) {
+        if (gCancelTransfer.load()) {
+            out.bytes = sent;
+            out.problem = fname + ": cancelled after " + bytesLabel(sent) + " of " + bytesLabel(total) +
+                          " - the phone keeps what it confirmed, so starting again continues from there";
+            return out;
+        }
+
+        std::string buf;
+        if (sent < total) {
+            ifs.clear();
+            ifs.seekg(static_cast<std::streamoff>(sent));
+            buf.resize(static_cast<size_t>(chunkBytes));
+            ifs.read(&buf[0], static_cast<std::streamsize>(chunkBytes));
+            const std::streamsize got = ifs.gcount();
+            if (got <= 0) {
+                out.bytes = sent;
+                out.problem = fname + ": this PC could not read its own file at offset " +
+                              std::to_string(sent) + " of " + std::to_string(total);
+                return out;
+            }
+            buf.resize(static_cast<size_t>(got));
+        }
+
+        const uint64_t before = sent;
+        const bool last = (sent + buf.size() >= total);
+        std::map<std::string, std::string> hdrs = {
+            {"Content-Type", "application/octet-stream"},
+            {"X-ChainIt-Chunk", "1"},
+            {"X-ChainIt-Offset", std::to_string(sent)},
+            {"X-ChainIt-Total", std::to_string(total)},
+        };
+        if (!buf.empty()) hdrs["X-ChainIt-Chunk-Sha256"] = sha256HexMemory(buf.data(), buf.size());
+        if (last) {
+            hdrs["X-ChainIt-Complete"] = "1";
+            if (!fileHash.empty()) hdrs["X-ChainIt-File-Sha256"] = fileHash;
+            progressStage("verifying", "final chunk sent - the phone checks the whole-file SHA-256");
+        } else {
+            progressStage("sending");
+        }
+
+        HttpReply rep = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "POST", url, buf, hdrs, chunkTimeout);
+
+        if (rep.status == 200) {
+            if (jsonHasKey(rep.body, "haveBytes")) {
+                const int64_t hb = jsonExtractInt(rep.body, "haveBytes", -1);
+                sent = (hb >= 0) ? static_cast<uint64_t>(hb) : sent + buf.size();
+            } else {
+                sent += buf.size();
+            }
+            progressAdvance(sent);
+            if (jsonHasKey(rep.body, "item") || jsonHasKey(rep.body, "bytes")) {
+                // The phone said the file is complete. Take its byte count, and its word on whether
+                // a digest was actually compared - "no hash was offered" is not "verified".
+                const int64_t b = jsonExtractInt(rep.body, "bytes", -1);
+                out.bytes = (b >= 0) ? static_cast<uint64_t>(b) : sent;
+                out.verified = jsonHasKey(rep.body, "verified") && jsonExtractBool(rep.body, "verified", false);
+                out.ok = true;
+                progressAdvance(out.bytes);
+                return out;
+            }
+            if (last) {
+                out.bytes = sent;
+                out.problem = fname + ": the phone accepted the final chunk but never confirmed the "
+                                      "file was complete, so it is not being reported as transferred";
+                return out;
+            }
+            if (sent == before && ++stalls > 3) {
+                out.bytes = sent;
+                out.problem = fname + ": the phone stopped accepting bytes at " + bytesLabel(sent) +
+                              " of " + bytesLabel(total);
+                return out;
+            }
+            continue;
+        }
+
+        if (rep.status == 409 || rep.status == 400) {
+            // Refused, and the refusal carries where the phone really is. Re-anchor and continue -
+            // but bound it, because a phone that keeps disagreeing is a fault, not a transfer.
+            const int64_t hb = jsonHasKey(rep.body, "haveBytes") ? jsonExtractInt(rep.body, "haveBytes", -1) : -1;
+            if (hb >= 0 && static_cast<uint64_t>(hb) != before && resumes < kUploadResumes) {
+                resumes++;
+                sent = static_cast<uint64_t>(hb);
+                progressResume(sent, "re-anchored to the " + bytesLabel(sent) + " the phone holds");
+                continue;
+            }
+            out.bytes = sent;
+            out.problem = fname + ": " + describePhoneReply(rep.status, phoneIp);
+            if (hb >= 0) out.problem += " (the phone holds " + bytesLabel(static_cast<uint64_t>(hb)) +
+                                        " of " + bytesLabel(total) + ")";
+            return out;
+        }
+
+        if (rep.status == 0) {
+            // The link dropped mid-file. This is the case the whole design exists for: ask the phone
+            // what survived and carry on, rather than reporting a failed transfer and starting over.
+            if (drops >= kUploadResumes) {
+                out.bytes = sent;
+                out.problem = fname + ": " + describePhoneReply(0, phoneIp) + " after " +
+                              std::to_string(drops) + " attempt(s) to continue";
+                return out;
+            }
+            drops++;
+            const int64_t hb = phoneUploadResumePoint(phoneIp, phoneDestDir, fname, total);
+            if (hb < 0) {
+                out.bytes = sent;
+                out.problem = fname + ": " + describePhoneReply(0, phoneIp);
+                return out;
+            }
+            sent = static_cast<uint64_t>(hb);
+            progressResume(sent, "the link dropped; the phone kept " + bytesLabel(sent) + " - continuing");
+            continue;
+        }
+
+        out.bytes = sent;
+        out.problem = fname + ": " + describePhoneReply(rep.status, phoneIp);
+        return out;
+    }
+}
+
+static PhoneXfer uploadLocalPathToPhone(const fs::path& localPath, const std::string& phoneIp,
+                                       const std::string& phoneDestDir, bool manageProgress = true) {
+    PhoneXfer out;
+    std::error_code ec;
+    const std::string fname = localPath.filename().u8string();
+
+    if (fs::is_directory(localPath, ec)) {
+        // A folder's progress is its measured total, not a file count: the bar means bytes on both
+        // sides of the transfer, and measurePathBytes refuses to invent a number.
+        const uint64_t folderTotal = manageProgress ? measurePathBytes(localPath) : 0;
+        if (manageProgress) {
+            progressBegin(fname + " (folder)", "pc_to_phone", progressTransportName(phoneIp), phoneIp,
+                          folderTotal);
+        }
+        std::string mkBody = "{\"parentDir\":\"" + jsonEscape(phoneDestDir) + "\",\"name\":\"" + jsonEscape(fname) + "\"}";
+        HttpReply mkRep = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "POST", "/chainit/mkdir", mkBody,
+                                            {{"Content-Type", "application/json"}}, 5000);
+        // A folder that already exists is not a failure. Anything else means its children have
+        // nowhere to land, so say so rather than reporting the bytes of files that went nowhere.
+        if (mkRep.status != 200 && mkRep.status != 201 && mkRep.status != 409) {
+            out.problem = "could not create the folder " + fname + " on the phone: " +
+                          describePhoneReply(mkRep.status, phoneIp);
+            return out;
+        }
+        std::string subDest = (phoneDestDir == "/" ? "" : phoneDestDir) + "/" + fname;
+        out.ok = true;
+        uint64_t landed = 0;
+        for (const auto& child : fs::directory_iterator(localPath, ec)) {
+            const PhoneXfer sub = uploadLocalPathToPhone(child.path(), phoneIp, subDest, false);
+            landed += sub.bytes;
+            if (manageProgress) progressAdvance(landed);
+            if (!sub.ok) {
+                out.ok = false;
+                if (out.problem.empty()) out.problem = sub.problem;
+            }
+            if (sub.verified) out.verified = true;
+        }
+        out.bytes = landed;
+        return out;
+    }
+
+    const uint64_t total = fs::is_regular_file(localPath, ec)
+                               ? static_cast<uint64_t>(fs::file_size(localPath, ec)) : 0;
+    if (manageProgress) {
+        progressBegin(fname, "pc_to_phone", progressTransportName(phoneIp), phoneIp, total);
+        progressStage("hashing", "SHA-256 of the whole file, so the phone can prove what landed");
+    }
+    struct ProgressGuard {
+        bool own;
+        ~ProgressGuard() { if (own) progressEnd(); }
+    } guard{manageProgress};
+
+    const std::string fileHash = sha256HexFile(localPath.wstring());
+
+    const int64_t resumePoint = phoneUploadResumePoint(phoneIp, phoneDestDir, fname, total);
+    if (resumePoint < 0) {
+        addLogLocked("VFS", "Phone does not support resumable chunks",
+                     fname + " - sending it in one request; update the APK so a dropped link can continue");
+        return uploadWholeFileToPhone(localPath, phoneIp, phoneDestDir, fname, fileHash);
+    }
+
+    uint64_t startAt = static_cast<uint64_t>(resumePoint);
+    if (startAt > total) {
+        // A part file bigger than the source cannot be ours. Say so and start clean rather than
+        // finalizing a file the phone would then reject on its digest.
+        addLogLocked("VFS", "Discarded a stale partial upload",
+                     fname + " - the phone held " + bytesLabel(startAt) + " of a " + bytesLabel(total) +
+                         " file, so the transfer restarts");
+        startAt = 0;
+    }
+    if (startAt > 0) {
+        progressResume(startAt, "the phone already held " + bytesLabel(startAt) + " - continuing from there");
+    }
+    return uploadChunkedToPhone(localPath, phoneIp, phoneDestDir, fname, fileHash, total, startAt);
+}
+
+/**
+ * Phone -> PC download, v2: chunked on every transport, resumable, per-chunk retried.
+ *
+ * The LAN path was already chunked. Bluetooth was not: with one worker the chunked branch was
+ * skipped entirely and control fell through to a single GET that buffered the *whole file* in a
+ * std::string under a 120 s deadline - so the transport the user relies on when there is no internet
+ * was the one that could not fetch a large file at all, needed RAM equal to the file, showed no
+ * progress, and threw everything away when the deadline tripped.
+ *
+ * Now the chunked pipeline runs on every transport; Bluetooth drives it sequentially with 256 KiB
+ * chunks. Each chunk is retried on its own (a dropped chunk is not a dropped file), a sidecar map
+ * records which chunks are already on disk so an interrupted download continues where it stopped,
+ * and the whole-file SHA-256 still gates the moment the part file becomes the real file.
+ */
+static PhoneXfer downloadPhonePathToLocal(const std::string& phoneIp, const std::string& phoneSrcPath,
+                                         const fs::path& localDestDir, bool manageProgress = true) {
     PhoneXfer out;
     std::error_code ec;
     fs::create_directories(localDestDir, ec);
@@ -3248,8 +3697,14 @@ static PhoneXfer downloadPhonePathToLocal(const std::string& phoneIp, const std:
     if (listRep.status == 200 && listRep.body.find("\"items\":[") != std::string::npos) {
         fs::path subLocal = localDestDir / fs::u8path(baseName);
         fs::create_directories(subLocal, ec);
-        // Extract child paths from items array
+        // A folder's total is not known until every child has been walked, so the progress row
+        // counts bytes landed and leaves the percentage off rather than guessing a denominator.
+        if (manageProgress) {
+            progressBegin(baseName + " (folder)", "phone_to_pc", progressTransportName(phoneIp), phoneIp, 0);
+        }
+        struct ProgressGuard { bool own; ~ProgressGuard() { if (own) progressEnd(); } } guard{manageProgress};
         out.ok = true;
+        uint64_t landed = 0;
         size_t pos = listRep.body.find("\"items\":[");
         while ((pos = listRep.body.find("\"path\":\"", pos)) != std::string::npos) {
             pos += 8;
@@ -3258,14 +3713,17 @@ static PhoneXfer downloadPhonePathToLocal(const std::string& phoneIp, const std:
             std::string childPath = listRep.body.substr(pos, endQ - pos);
             pos = endQ + 1;
             if (!childPath.empty() && childPath != phoneSrcPath) {
-                const PhoneXfer sub = downloadPhonePathToLocal(phoneIp, childPath, subLocal);
-                out.bytes += sub.bytes;
+                const PhoneXfer sub = downloadPhonePathToLocal(phoneIp, childPath, subLocal, false);
+                landed += sub.bytes;
+                if (manageProgress) progressAdvance(landed);
                 if (!sub.ok) {
                     out.ok = false;
                     if (out.problem.empty()) out.problem = sub.problem;
                 }
+                if (sub.verified) out.verified = true;
             }
         }
+        out.bytes = landed;
         return out;
     }
 
@@ -3273,10 +3731,16 @@ static PhoneXfer downloadPhonePathToLocal(const std::string& phoneIp, const std:
     const fs::path dst = localDestDir / fs::u8path(baseName);
 
     // --- probe size + published whole-file SHA-256 with a 1-byte range request ---
+    // X-ChainIt-Want-File-Sha asks for the whole-file digest explicitly. Since v2.0.0 the phone
+    // hashes only the range it serves on a partial response - hashing the entire file on every chunk
+    // made a chunked download quadratic (a 2 GB file at 2 MiB chunks hashed 2 TB). This probe is the
+    // one request that needs the whole-file digest, because it is the gate the assembled part file is
+    // checked against before it is allowed to become the real file. An older phone ignores the header
+    // and sends the digest anyway, so both directions still work.
     uint64_t total = 0;
     std::string fileSha;
     HttpReply probe = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "GET", rawUrl, "",
-                                         {{"Range", "bytes=0-0"}}, 8000);
+                                         {{"Range", "bytes=0-0"}, {"X-ChainIt-Want-File-Sha", "1"}}, 8000);
     if (probe.status == 206 && probe.headers.count("content-range")) {
         const std::string cr = probe.headers["content-range"];
         const size_t slash = cr.find('/');
@@ -3284,97 +3748,226 @@ static PhoneXfer downloadPhonePathToLocal(const std::string& phoneIp, const std:
     }
     if (probe.headers.count("x-chainit-file-sha256")) fileSha = probe.headers["x-chainit-file-sha256"];
 
+    if (manageProgress) {
+        progressBegin(baseName, "phone_to_pc", progressTransportName(phoneIp), phoneIp, total);
+    }
+    struct ProgressGuard { bool own; ~ProgressGuard() { if (own) progressEnd(); } } guard{manageProgress};
+
     const bool viaBt = isBtEndpoint(phoneIp);
     const int workers = viaBt ? 1 : kTransferWorkersLan; // RFCOMM is one serialized stream
+    const uint64_t chunkBytes = transferChunkBytesFor(phoneIp);
+    const int chunkTimeout = transferChunkTimeoutMs(phoneIp, chunkBytes);
 
-    // --- parallel chunk pipeline (2 MiB chunks, per-chunk SHA-256, atomic finalize) ---
-    bool parallelOk = false;
-    if (total > kTransferChunkBytes && workers > 1) {
+    // --- chunked pipeline: per-chunk SHA-256, per-chunk retry, resumable, atomic finalize ---
+    bool chunkedOk = false;
+    std::string failWhy;
+    uint64_t confirmedBytes = 0;
+    if (total > chunkBytes) {
         const std::wstring partPath = dst.wstring() + L".chainit-part";
-        // Hidden + temporary: the reassembly buffer is a transfer-only artefact and must
-        // never appear in Explorer, on the desktop, or in any user-facing listing.
+        const std::wstring mapPath = partPath + L".map";
+        const uint64_t chunkCount = (total + chunkBytes - 1) / chunkBytes;
+        std::vector<uint8_t> done(static_cast<size_t>(chunkCount), 0);
+        std::mutex mapMtx;
+        uint64_t haveBytes = 0;
+
+        // A previous attempt may have left a part file and a map. Reuse them only when every field
+        // matches what the phone is offering *now*: a different size or digest means a different
+        // file, and resuming into it would produce a corrupt mix that no gate would catch.
+        {
+            std::ifstream mf(mapPath.c_str(), std::ios::binary);
+            std::string line;
+            std::error_code fec;
+            const bool sizeOk = fs::exists(fs::path(partPath), fec) &&
+                                fs::file_size(fs::path(partPath), fec) == total;
+            if (sizeOk && mf && std::getline(mf, line) && line == std::to_string(total) &&
+                std::getline(mf, line) && line == (fileSha.empty() ? std::string("-") : fileSha) &&
+                std::getline(mf, line) && line == std::to_string(chunkBytes) &&
+                std::getline(mf, line) && line.size() == done.size()) {
+                for (size_t k = 0; k < done.size(); ++k) {
+                    if (line[k] != '1') continue;
+                    done[k] = 1;
+                    const uint64_t off = static_cast<uint64_t>(k) * chunkBytes;
+                    haveBytes += std::min<uint64_t>(chunkBytes, total - off);
+                }
+            }
+        }
+        confirmedBytes = haveBytes;
+        if (haveBytes > 0) {
+            progressResume(haveBytes, "continuing a previous attempt - " + bytesLabel(haveBytes) +
+                                      " of " + bytesLabel(total) + " is already on this PC");
+        }
+
         SetFileAttributesW(partPath.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY);
-        HANDLE hFile = CreateFileW(partPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                                   CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        HANDLE hFile = CreateFileW(partPath.c_str(), GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   haveBytes > 0 ? OPEN_EXISTING : CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY, nullptr);
         if (hFile != INVALID_HANDLE_VALUE) {
-            LONG64 fileSize = static_cast<LONG64>(total);
-            SetFilePointer(hFile, static_cast<LONG>(fileSize & 0xFFFFFFFF), nullptr, FILE_BEGIN);
-            SetFilePointer(hFile, static_cast<LONG>(fileSize >> 32), nullptr, FILE_CURRENT);
-            SetEndOfFile(hFile);
-            SetFilePointer(hFile, 0, nullptr, FILE_BEGIN);
+            if (haveBytes == 0) {
+                LONG64 fileSize = static_cast<LONG64>(total);
+                SetFilePointer(hFile, static_cast<LONG>(fileSize & 0xFFFFFFFF), nullptr, FILE_BEGIN);
+                SetFilePointer(hFile, static_cast<LONG>(fileSize >> 32), nullptr, FILE_CURRENT);
+                SetEndOfFile(hFile);
+            }
+
+            auto writeMap = [&]() {
+                std::ofstream mf(mapPath.c_str(), std::ios::binary | std::ios::trunc);
+                if (!mf) return;
+                mf << total << "\n" << (fileSha.empty() ? "-" : fileSha) << "\n" << chunkBytes << "\n";
+                for (size_t k = 0; k < done.size(); ++k) mf << (done[k] ? '1' : '0');
+                mf << "\n";
+            };
+
+            // Only the chunks that are not already on disk are queued, so a resumed attempt does no
+            // work it has already paid for.
+            std::vector<uint64_t> pending;
+            pending.reserve(done.size());
+            for (size_t k = 0; k < done.size(); ++k) {
+                if (!done[k]) pending.push_back(static_cast<uint64_t>(k));
+            }
 
             std::atomic<uint64_t> cursor{0};
             std::atomic<bool> failed{false};
+            std::atomic<uint64_t> confirmed{haveBytes};
+            std::atomic<uint64_t> chunkDigests{0};
+            std::mutex whyMtx;
             std::vector<std::thread> pool;
             for (int w = 0; w < workers; ++w) {
                 pool.emplace_back([&]() {
-                    while (!failed.load()) {
-                        const uint64_t off = cursor.fetch_add(kTransferChunkBytes);
-                        if (off >= total) break;
-                        const uint64_t len = std::min<uint64_t>(kTransferChunkBytes, total - off);
+                    while (!failed.load() && !gCancelTransfer.load()) {
+                        const uint64_t slot = cursor.fetch_add(1);
+                        if (slot >= pending.size()) break;
+                        const uint64_t idx = pending[static_cast<size_t>(slot)];
+                        const uint64_t off = idx * chunkBytes;
+                        const uint64_t len = std::min<uint64_t>(chunkBytes, total - off);
                         const std::string range = "bytes=" + std::to_string(off) + "-" + std::to_string(off + len - 1);
-                        HttpReply chunk = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "GET", rawUrl, "",
-                                                             {{"Range", range}}, 60000);
-                        if (chunk.status != 206 && chunk.status != 200) {
-                            failed.store(true);
-                            break;
-                        }
-                        if (chunk.body.size() != len) {
-                            failed.store(true);
-                            break;
-                        }
-                        if (chunk.headers.count("x-chainit-chunk-sha256")) {
-                            const std::string got = sha256HexMemory(chunk.body.data(), chunk.body.size());
-                            if (got != chunk.headers["x-chainit-chunk-sha256"]) {
-                                gIntegrityFailures.fetch_add(1);
+                        bool landed = false;
+                        for (int attempt = 1; attempt <= kChunkAttempts; ++attempt) {
+                            if (failed.load() || gCancelTransfer.load()) break;
+                            HttpReply chunk = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "GET", rawUrl, "",
+                                                                 {{"Range", range}}, chunkTimeout);
+                            if ((chunk.status != 206 && chunk.status != 200) || chunk.body.size() != len) {
+                                // A range the phone cannot satisfy will not become satisfiable by
+                                // asking again, so it is not worth two more round trips and their
+                                // timeouts. Everything else is retried: over RFCOMM a lost chunk is
+                                // the common case, and the old code turned it into a lost file.
+                                if (chunk.status == 416) attempt = kChunkAttempts;
+                                progressAdvance(confirmed.load(), false, attempt > 1);
+                                if (attempt == kChunkAttempts) {
+                                    std::lock_guard<std::mutex> lk(whyMtx);
+                                    failWhy = describePhoneReply(chunk.status, phoneIp) + " after " +
+                                              std::to_string(kChunkAttempts) + " attempt(s) at offset " +
+                                              std::to_string(off);
+                                    failed.store(true);
+                                }
+                                continue;
+                            }
+                            if (chunk.headers.count("x-chainit-chunk-sha256")) {
+                                const std::string got = sha256HexMemory(chunk.body.data(), chunk.body.size());
+                                if (got != chunk.headers["x-chainit-chunk-sha256"]) {
+                                    gIntegrityFailures.fetch_add(1);
+                                    std::lock_guard<std::mutex> lk(whyMtx);
+                                    failWhy = "a chunk did not match the SHA-256 the phone published for it";
+                                    failed.store(true);
+                                    break;
+                                }
+                                gIntegrityChunksOk.fetch_add(1);
+                                chunkDigests.fetch_add(1);
+                            }
+                            OVERLAPPED ov{};
+                            ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFF);
+                            ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+                            DWORD written = 0;
+                            if (!WriteFile(hFile, chunk.body.data(), static_cast<DWORD>(len), &written, &ov) ||
+                                written != static_cast<DWORD>(len)) {
+                                std::lock_guard<std::mutex> lk(whyMtx);
+                                failWhy = "this PC could not write the chunk to disk (full or locked destination)";
                                 failed.store(true);
                                 break;
                             }
-                            gIntegrityChunksOk.fetch_add(1);
-                        }
-                        OVERLAPPED ov{};
-                        ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFF);
-                        ov.OffsetHigh = static_cast<DWORD>(off >> 32);
-                        DWORD written = 0;
-                        if (!WriteFile(hFile, chunk.body.data(), static_cast<DWORD>(len), &written, &ov) ||
-                            written != static_cast<DWORD>(len)) {
-                            failed.store(true);
+                            landed = true;
                             break;
+                        }
+                        if (landed) {
+                            uint64_t nowBytes = 0;
+                            {
+                                std::lock_guard<std::mutex> lk(mapMtx);
+                                done[static_cast<size_t>(idx)] = 1;
+                                nowBytes = confirmed.fetch_add(len) + len;
+                                if ((idx % 16) == 15) writeMap();
+                            }
+                            progressAdvance(nowBytes);
                         }
                     }
                 });
             }
             for (auto& t : pool) t.join();
+            {
+                std::lock_guard<std::mutex> lk(mapMtx);
+                writeMap();   // whatever survived is now on record, so the next attempt resumes
+            }
+            confirmedBytes = confirmed.load();
             FlushFileBuffers(hFile);
             CloseHandle(hFile);
             SetFileAttributesW(partPath.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY);
+
+            if (gCancelTransfer.load()) {
+                out.bytes = confirmedBytes;
+                out.problem = baseName + ": cancelled after " + bytesLabel(confirmedBytes) + " of " +
+                              bytesLabel(total) + " - what landed is kept, so starting again continues there";
+                return out;
+            }
+
             if (!failed.load()) {
                 // whole-file integrity gate before the partial ever becomes visible
-                if (fileSha.empty() || sha256HexFile(partPath) == fileSha) {
+                const bool digestCompared = !fileSha.empty();
+                if (!digestCompared || sha256HexFile(partPath) == fileSha) {
                     if (MoveFileExW(partPath.c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) {
                         SetFileAttributesW(dst.wstring().c_str(), FILE_ATTRIBUTE_NORMAL);
-                        parallelOk = true;
+                        DeleteFileW(mapPath.c_str());
+                        chunkedOk = true;
+                        out.verified = digestCompared || chunkDigests.load() > 0;
+                    } else {
+                        std::lock_guard<std::mutex> lk(whyMtx);
+                        failWhy = "this PC could not move the finished file into place";
                     }
                 } else {
                     gIntegrityFailures.fetch_add(1);
                     addLogLocked("SECURITY", "Transfer aborted: whole-file SHA-256 mismatch", phoneSrcPath);
+                    std::lock_guard<std::mutex> lk(whyMtx);
+                    failWhy = "what arrived did not match the phone's whole-file SHA-256, so nothing was kept";
+                    DeleteFileW(partPath.c_str());
+                    DeleteFileW(mapPath.c_str());
+                    confirmedBytes = 0;
                 }
             }
-            if (!parallelOk) DeleteFileW(partPath.c_str());
-        }
-        if (parallelOk) {
-            addLogLocked("VFS", "Parallel chunked transfer completed",
-                         baseName + " (" + std::to_string(total) + " B in " + std::to_string(workers) +
-                             " simultaneous 2 MiB streams, every chunk SHA-256 verified)");
-            out.bytes = total;
-            out.ok = true;
-            out.verified = true;   // every 2 MiB chunk was SHA-256 checked before the rename
+
+            if (chunkedOk) {
+                addLogLocked("VFS", "Chunked transfer completed",
+                             baseName + " (" + bytesLabel(total) + " in " + std::to_string(chunkCount) +
+                                 " x " + bytesLabel(chunkBytes) + " chunk(s), " + std::to_string(workers) +
+                                 (workers > 1 ? " simultaneous streams" : " sequential stream") +
+                                 (haveBytes > 0 ? ", resumed from " + bytesLabel(haveBytes) : "") + ")");
+                out.bytes = total;
+                out.ok = true;
+                progressAdvance(total);
+                return out;
+            }
+            // The part file and its map stay on disk: that is what makes the next attempt a
+            // continuation instead of a restart. Say so, with the real cause and the real count.
+            out.bytes = confirmedBytes;
+            out.problem = baseName + ": " + (failWhy.empty() ? std::string("the transfer did not finish") : failWhy) +
+                          " - " + bytesLabel(confirmedBytes) + " of " + bytesLabel(total) +
+                          " is on disk, so trying again continues from there";
             return out;
         }
-        // fall through to the single-stream path on any parallel failure
+        out.problem = baseName + ": this PC could not create " + dst.u8string() + ".chainit-part to receive it";
+        return out;
     }
 
-    HttpReply rawRep = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "GET", rawUrl, "", {}, 120000);
+    // Small enough to fetch in one request (or the phone published no size at all, so there is
+    // nothing to chunk against). The deadline is scaled from what is actually being asked for.
+    const int fallbackTimeout = total > 0 ? transferChunkTimeoutMs(phoneIp, total) : 120000;
+    HttpReply rawRep = httpRequestToPhone(phoneIp, PHONE_VFS_PORT, "GET", rawUrl, "", {}, fallbackTimeout);
     if (rawRep.status == 200) {
         if (!fileSha.empty()) {
             const std::string got = sha256HexMemory(rawRep.body.data(), rawRep.body.size());
@@ -3672,12 +4265,12 @@ static ShortcutResult createDesktopShortcut() {
 // Tray icon handle (declared early so the updater can drop the icon before it exits).
 static NOTIFYICONDATAW gNid{};
 
-static const char* const kChainItAppVersion = "1.9.0";
+static const char* const kChainItAppVersion = "2.0.0";
 /** Increases with every release (mirrors the APK versionCode). Published on the
  *  File Manager window as the "ChainItBuild" property so that a newly launched
  *  build can tell a *current* resident instance from an *older* one - and take
  *  over from the older one instead of politely handing the user back to it. */
-static const int kChainItBuildNumber = 11;
+static const int kChainItBuildNumber = 12;
 
 static std::vector<std::wstring> updateUrlCandidates() {
     std::vector<std::wstring> urls;
@@ -4021,13 +4614,20 @@ static std::string appUpdateJson(const AppUpdateResult& r) {
     return ss.str();
 }
 
-static void sendHttpResponse(
-    SOCKET client,
+/**
+ * The header block every HTTP response on this PC sends, buffered or streamed.
+ *
+ * It is one function because the details in it are load-bearing in both paths: the CORS header set,
+ * and above all X-ChainIt-Pc-Bt, which is how the phone learns this PC's Bluetooth address from any
+ * reply at all instead of sweeping its paired-device list. A second copy of these headers written for
+ * a streaming path would eventually miss one, and the symptom would be "Bluetooth stopped finding the
+ * PC" - nowhere near the file that caused it.
+ */
+static std::string httpHeaderBlock(
     int status,
     const std::string& reason,
     const std::string& contentType,
-    const void* body,
-    size_t bodyLen,
+    unsigned long long bodyLen,
     const std::map<std::string, std::string>& extraHeaders = {}
 ) {
     std::ostringstream hdr;
@@ -4051,7 +4651,20 @@ static void sendHttpResponse(
         hdr << kv.first << ": " << kv.second << "\r\n";
     }
     hdr << "\r\n";
-    std::string h = hdr.str();
+    return hdr.str();
+}
+
+static void sendHttpResponse(
+    SOCKET client,
+    int status,
+    const std::string& reason,
+    const std::string& contentType,
+    const void* body,
+    size_t bodyLen,
+    const std::map<std::string, std::string>& extraHeaders = {}
+) {
+    const std::string h = httpHeaderBlock(status, reason, contentType,
+                                          static_cast<unsigned long long>(bodyLen), extraHeaders);
     send(client, h.data(), static_cast<int>(h.size()), 0);
     const char* p = static_cast<const char*>(body);
     size_t off = 0;
@@ -4082,6 +4695,7 @@ static const char* httpReasonPhrase(int status) {
         case 405: return "Method Not Allowed";
         case 409: return "Conflict";
         case 413: return "Payload Too Large";
+        case 416: return "Range Not Satisfiable";
         case 429: return "Too Many Requests";
         case 500: return "Internal Server Error";
         case 502: return "Bad Gateway";
@@ -4089,6 +4703,179 @@ static const char* httpReasonPhrase(int status) {
         case 507: return "Insufficient Storage";
         default: return (status >= 500) ? "Server Error" : "Error";
     }
+}
+
+/**
+ * Serves one local file with real Range support, streaming from disk.
+ *
+ * What this replaces: `/api/vfs/pc/raw` read the entire file into a std::string (`ss << ifs.rdbuf()`)
+ * and answered 200 no matter what the peer asked for. Two consequences, both of them fatal for the
+ * offline link. A 4 GB video cost 4 GB of RAM on this PC just to send; and the phone, which had no
+ * way to ask for a piece, had to pull the whole thing inside one request under one deadline - so
+ * anything bigger than a few tens of MB over Bluetooth RFCOMM arrived truncated, and the phone called
+ * that a successful save. Range support is what makes the phone's chunked, resumable, verified
+ * download possible at all: every piece becomes its own request, with its own deadline, its own retry
+ * and its own SHA-256.
+ *
+ * Ranges are honoured exactly or refused. A request this PC cannot meet byte for byte gets 416 with
+ * the real size, never a 206 whose body starts somewhere other than where its Content-Range says: a
+ * shifted or short body is silent corruption that the peer can only catch by failing a hash, after
+ * burning every retry it has.
+ *
+ * Returns the number of body bytes actually put on the wire, so the caller records what was served
+ * rather than what the file happens to weigh right now.
+ */
+static uint64_t sendLocalFileRanged(
+    SOCKET client,
+    const fs::path& full,
+    const std::string& rangeHeader,
+    bool wantFileSha,
+    const std::map<std::string, std::string>& extraHeaders
+) {
+    std::error_code ec;
+    const uint64_t size = fs::file_size(full, ec);
+    if (ec || !fs::is_regular_file(full, ec)) {
+        const std::string msg = "this PC could not read " + full.filename().u8string() + " to send it";
+        sendHttpResponse(client, 500, httpReasonPhrase(500), "text/plain", msg.data(), msg.size());
+        return 0;
+    }
+
+    uint64_t start = 0;
+    uint64_t end = size ? size - 1 : 0;
+    bool partial = false;
+    bool unsatisfiable = false;
+
+    // RFC 7233, one range. A multi-range request ("bytes=0-1,4-5") is served whole as a 200 rather
+    // than answered with a 206 that quietly drops every range after the first comma.
+    if (size > 0 && rangeHeader.size() > 6 && rangeHeader.compare(0, 6, "bytes=") == 0 &&
+        rangeHeader.find(',') == std::string::npos) {
+        const std::string spec = rangeHeader.substr(6);
+        const size_t dash = spec.find('-');
+        if (dash != std::string::npos) {
+            const std::string headTxt = spec.substr(0, dash);
+            const std::string tailTxt = spec.substr(dash + 1);
+            auto digits = [](const std::string& t) {
+                return !t.empty() && t.find_first_not_of("0123456789") == std::string::npos;
+            };
+            if (headTxt.empty() && digits(tailTxt)) {
+                // "bytes=-N" is the suffix form: the LAST N bytes, not the first N.
+                const uint64_t n = std::strtoull(tailTxt.c_str(), nullptr, 10);
+                if (n > 0) {
+                    start = n >= size ? 0 : size - n;
+                    end = size - 1;
+                    partial = true;
+                }
+            } else if (digits(headTxt)) {
+                const uint64_t h = std::strtoull(headTxt.c_str(), nullptr, 10);
+                if (h > size - 1) {
+                    unsatisfiable = true;
+                } else {
+                    start = h;
+                    const uint64_t t = digits(tailTxt) ? std::strtoull(tailTxt.c_str(), nullptr, 10) : 0;
+                    end = (digits(tailTxt) && t >= h && t < size) ? t : size - 1;
+                    partial = true;
+                }
+            }
+        }
+    }
+
+    if (unsatisfiable) {
+        // 416, not a 206 with an empty body. This is what a stale resume looks like from the other
+        // side: the phone's part file remembers an offset past the end of a file that has since
+        // changed here. Answering "here are zero bytes of your range" would let it believe a chunk
+        // landed and assemble a short file that only a final hash could catch.
+        std::map<std::string, std::string> h = extraHeaders;
+        h["Content-Range"] = "bytes */" + std::to_string(size);
+        h["Accept-Ranges"] = "bytes";
+        const std::string msg = "the requested range starts past the end of " +
+                                full.filename().u8string() + ", which is " + std::to_string(size) + " bytes";
+        sendHttpResponse(client, 416, httpReasonPhrase(416), "text/plain", msg.data(), msg.size(), h);
+        return 0;
+    }
+
+    const uint64_t length = size ? (end - start + 1) : 0;
+
+    std::map<std::string, std::string> h = extraHeaders;
+    h["Accept-Ranges"] = "bytes";
+    if (partial) {
+        h["Content-Range"] =
+            "bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(size);
+    }
+    if (wantFileSha) {
+        // Asked for, so paid for: this is the digest the phone gates its assembled file against
+        // before it is allowed to replace the real one.
+        const std::string whole = sha256HexFile(full.wstring());
+        if (!whole.empty()) h["X-ChainIt-File-Sha256"] = whole;
+    }
+
+    const std::string mime = guessMime(full.filename().u8string());
+
+    // A piece small enough to hold is hashed before it goes out, so the peer can verify exactly the
+    // bytes it asked for. Every chunk request in the v2 protocol is 256 KiB or 2 MiB, so this is the
+    // path a chunked transfer takes.
+    static const uint64_t kServeBufferBytes = 8ull * 1024 * 1024;
+    if (length <= kServeBufferBytes) {
+        std::ifstream ifs(full, std::ios::binary);
+        if (!ifs) {
+            const std::string msg = "this PC could not open " + full.filename().u8string();
+            sendHttpResponse(client, 500, httpReasonPhrase(500), "text/plain", msg.data(), msg.size());
+            return 0;
+        }
+        std::string data(static_cast<size_t>(length), '\0');
+        if (length > 0) {
+            ifs.seekg(static_cast<std::streamoff>(start));
+            ifs.read(&data[0], static_cast<std::streamsize>(length));
+            const std::streamsize got = ifs.gcount();
+            if (got < static_cast<std::streamsize>(length)) {
+                // The file shrank between measuring it and reading it. Say so: sending a body shorter
+                // than the Content-Length about to be promised would desynchronise the connection.
+                const std::string msg = full.filename().u8string() + " changed while it was being read (" +
+                                        std::to_string(static_cast<long long>(got)) + " of " +
+                                        std::to_string(length) + " bytes)";
+                sendHttpResponse(client, 500, httpReasonPhrase(500), "text/plain", msg.data(), msg.size());
+                return 0;
+            }
+        }
+        if (!data.empty()) h["X-ChainIt-Chunk-Sha256"] = sha256HexMemory(data.data(), data.size());
+        const int status = partial ? 206 : 200;
+        sendHttpResponse(client, status, httpReasonPhrase(status), mime, data.data(), data.size(), h);
+        return data.size();
+    }
+
+    // Bigger than that, and nobody asked for a piece of it: stream it from disk and never hold it.
+    // This is a browser or the phone's legacy single-shot path pulling a large file.
+    std::ifstream ifs(full, std::ios::binary);
+    if (!ifs) {
+        const std::string msg = "this PC could not open " + full.filename().u8string();
+        sendHttpResponse(client, 500, httpReasonPhrase(500), "text/plain", msg.data(), msg.size());
+        return 0;
+    }
+    ifs.seekg(static_cast<std::streamoff>(start));
+    const int status = partial ? 206 : 200;
+    const std::string head =
+        httpHeaderBlock(status, httpReasonPhrase(status), mime, static_cast<unsigned long long>(length), h);
+    send(client, head.data(), static_cast<int>(head.size()), 0);
+    std::vector<char> buf(65536);
+    uint64_t remaining = length;
+    uint64_t served = 0;
+    while (remaining > 0) {
+        const std::streamsize want =
+            static_cast<std::streamsize>((std::min<uint64_t>(buf.size(), remaining)));
+        ifs.read(buf.data(), want);
+        const std::streamsize got = ifs.gcount();
+        if (got <= 0) break;
+        const char* at = buf.data();
+        std::streamsize off = 0;
+        while (off < got) {
+            const int n = send(client, at + off, static_cast<int>(got - off), 0);
+            if (n <= 0) break;
+            off += n;
+        }
+        if (off < got) break; // the peer stopped listening
+        served += static_cast<uint64_t>(got);
+        remaining -= static_cast<uint64_t>(got);
+    }
+    return served;
 }
 
 static void sendJsonStr(SOCKET client, int status, const std::string& json) {
@@ -4932,24 +5719,50 @@ static void handleHttpClient(SOCKET client) {
             // durationMs 0, so a saved file showed up in the Recent tab with no rate and no
             // duration at all - an honest zero, but an incomplete one.
             const int64_t dlStarted = nowMs();
-            std::ifstream ifs(full, std::ios::binary);
-            std::ostringstream ss;
-            ss << ifs.rdbuf();
-            std::string data = ss.str();
+            const std::string rangeHeader = headers.count("range") ? headers["range"] : std::string();
+            const bool wantFileSha = headers.count("x-chainit-want-file-sha") &&
+                                     headers["x-chainit-want-file-sha"] == "1";
             std::map<std::string, std::string> extra;
             if (dl) extra["Content-Disposition"] = "attachment; filename=\"" + urlEncode(full.filename().u8string()) + "\"";
-            sendHttpResponse(client, 200, "OK", guessMime(full.filename().u8string()), data.data(), data.size(), extra);
-            // Only an explicit save is a share. The phone also fetches /raw to preview images, and
+            const uint64_t served = sendLocalFileRanged(client, full, rangeHeader, wantFileSha, extra);
+
+            // Only an explicit save is a share - the phone also fetches /raw to preview images, and
             // recording those would bury the files the user actually took.
-            if (dl && !isPhone) {
-                const int64_t elapsed = (std::max)(static_cast<int64_t>(1), nowMs() - dlStarted);
-                const double mbps = (static_cast<double>(data.size()) / (1048576.0)) /
-                                    (static_cast<double>(elapsed) / 1000.0);
-                std::string transport;
-                { std::lock_guard<std::mutex> lk(gState.mtx); transport = gState.activeTransportId; }
-                recordTransfer("download", "pc_to_phone", full.filename().u8string(),
-                               static_cast<int64_t>(data.size()), mbps, transport, "phone-download",
-                               full.generic_u8string());
+            //
+            // And only a *whole* file arriving is one transfer. Since v2.0.0 the phone pulls a large
+            // file as many ranged pieces, so recording per request would put one row per 2 MiB into
+            // the Recent tab: a 4 GB video as 2048 entries, each claiming to be the file, each with a
+            // rate computed from one chunk. The phone instead reports when it has finished assembling
+            // - with the byte count it confirmed and the wall time that actually took - and those two
+            // measured numbers are what gets recorded. If they are missing or unparseable, nothing is
+            // recorded at all; a gap in the Recent tab is recoverable, an invented row is not.
+            // Carried in the query, not in headers: the phone's request path has no header plumbing,
+            // and adding one for two numbers would touch every transport it speaks.
+            const std::string doneParam = getQueryParam(queryStr, "complete", "");
+            const std::string msParam = getQueryParam(queryStr, "ms", "");
+            const bool phoneFinished = !doneParam.empty() && !msParam.empty();
+            if (dl && !isPhone && (rangeHeader.empty() || phoneFinished)) {
+                int64_t bytes = static_cast<int64_t>(served);
+                int64_t elapsed = (std::max)(static_cast<int64_t>(1), nowMs() - dlStarted);
+                if (phoneFinished) {
+                    const int64_t repBytes = std::strtoll(doneParam.c_str(), nullptr, 10);
+                    const int64_t repMs = std::strtoll(msParam.c_str(), nullptr, 10);
+                    if (repBytes <= 0 || repMs <= 0) {
+                        bytes = 0;
+                    } else {
+                        bytes = repBytes;
+                        elapsed = repMs;
+                    }
+                }
+                if (bytes > 0) {
+                    const double mbps = (static_cast<double>(bytes) / (1048576.0)) /
+                                        (static_cast<double>(elapsed) / 1000.0);
+                    std::string transport;
+                    { std::lock_guard<std::mutex> lk(gState.mtx); transport = gState.activeTransportId; }
+                    recordTransfer("download", "pc_to_phone", full.filename().u8string(),
+                                   bytes, mbps, transport, "phone-download",
+                                   full.generic_u8string());
+                }
             }
             closesocket(client);
             return;
@@ -6485,6 +7298,9 @@ static const int kTabH    = 38;
 static const int kToolH   = 42;
 static const int kPathH   = 26;
 static const int kStatusH = 28;
+/** Height of the transfer band. A live transfer takes real space: the panes shrink by this
+ *  much rather than having the bar float over rows the user is trying to read. */
+static const int kProgressH = 48;
 
 static HFONT gFontUi = nullptr, gFontBold = nullptr, gFontTitle = nullptr;
 static HFONT gFontSmall = nullptr, gFontMono = nullptr;
@@ -6617,6 +7433,9 @@ struct UiLayout {
     RECT recentList{};
     RECT recentBtns[2]{};
     int recentBtnCount = 0;
+    /** Band above the status bar, reserved only while a transfer is live. */
+    RECT progress{};
+    bool hasProgress = false;
 };
 
 static const wchar_t* kToolLabels[] = {
@@ -6665,7 +7484,11 @@ static UiLayout uiComputeLayout(HWND hwnd) {
 
     L.dual = (gDualPane && gTab == TAB_FILES && L.cx >= 900);
     const int top = kTabH + kToolH;
-    const int bot = L.cy - kStatusH;
+    // Reserve the band on every tab: a transfer keeps running while the user reads the Link tab, and
+    // a bar that only exists on Files is a bar the user has to go looking for.
+    L.hasProgress = progressActive();
+    const int bot = L.cy - kStatusH - (L.hasProgress ? kProgressH : 0);
+    L.progress = L.hasProgress ? RECT{0, L.cy - kStatusH - kProgressH, L.cx, L.cy - kStatusH} : RECT{};
     if (gTab != TAB_FILES) {
         L.panes = 0;
         // Action column on the right of the Link tab only. Buttons that would fall
@@ -7502,6 +8325,97 @@ static void uiPaintRecentTab(HDC dc, const UiLayout& L) {
     (void)rowW;
 }
 
+/** Where the Cancel control was drawn. Written and read on the UI thread only. */
+static RECT gProgressCancelRect{};
+
+/**
+ * The live transfer band.
+ *
+ * Every number here is measured: the byte count is what the far end confirmed, the rate is that
+ * count over this transfer's own clock, and the ETA is the remainder divided by that rate. When the
+ * total is genuinely unknown - a folder whose children have not all been walked - the bar is left
+ * empty and the row says how much has moved, because a percentage with a guessed denominator is a
+ * lie with a decimal point on it.
+ */
+static void uiPaintProgress(HDC dc, const UiLayout& L) {
+    if (!L.hasProgress) { gProgressCancelRect = RECT{}; return; }
+    TransferProgress tp;
+    {
+        std::lock_guard<std::mutex> lk(gProgressMtx);
+        tp = gProgress;
+    }
+    if (!tp.active) { gProgressCancelRect = RECT{}; return; }
+
+    const RECT r = L.progress;
+    uiFill(dc, r, kColChrome2);
+    uiLine(dc, 0, r.top, L.cx, r.top, kColLine);
+
+    // --- Cancel control, right aligned ---
+    const int cw = 96, chh = 24;
+    gProgressCancelRect = RECT{r.right - cw - 16, r.top + 7, r.right - 16, r.top + 7 + chh};
+    const bool cancelling = tp.cancelRequested;
+    uiRound(dc, gProgressCancelRect, cancelling ? kColChrome : kColBtn,
+            cancelling ? kColLine : kColAmber, 6);
+    uiText(dc, gProgressCancelRect, cancelling ? L"Cancelling\u2026" : L"Cancel",
+           cancelling ? kColFaint : kColAmber, gFontSmall,
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // --- line 1: what is moving, and the numbers that describe it ---
+    std::wstring left = uiUtf8ToWide(tp.label);
+    const std::wstring detail = tp.note.empty() ? uiUtf8ToWide(tp.stage) : uiUtf8ToWide(tp.note);
+    left += L"   \u00B7   " + detail + L"   \u00B7   " + uiUtf8ToWide(tp.transport);
+
+    std::wstring right;
+    const bool known = tp.total > 0;
+    if (known) {
+        const int pct = static_cast<int>(static_cast<double>(tp.done) * 100.0 / static_cast<double>(tp.total));
+        right = uiFormatBytes(tp.done) + L" of " + uiFormatBytes(tp.total) + L"   \u00B7   " +
+                std::to_wstring(pct > 100 ? 100 : pct) + L"%";
+    } else {
+        right = uiFormatBytes(tp.done) + L" moved";
+    }
+    wchar_t rb[48];
+    swprintf(rb, 48, L"%.2f MB/s", tp.rateMBps);
+    if (tp.rateMBps > 0.005) right += L"   \u00B7   " + std::wstring(rb);
+    if (known && tp.rateMBps > 0.005 && tp.total > tp.done) {
+        const double remSec = static_cast<double>(tp.total - tp.done) / (tp.rateMBps * 1024.0 * 1024.0);
+        wchar_t eb[48];
+        if (remSec < 90) swprintf(eb, 48, L"%.0f s left", remSec);
+        else if (remSec < 5400) swprintf(eb, 48, L"%.0f min left", remSec / 60.0);
+        else swprintf(eb, 48, L"%.1f h left", remSec / 3600.0);
+        right += L"   \u00B7   " + std::wstring(eb);
+    }
+    if (tp.retries > 0) right += L"   \u00B7   " + std::to_wstring(tp.retries) + L" retried";
+    if (tp.resumes > 0) right += L"   \u00B7   resumed " + std::to_wstring(tp.resumes) + L"\u00D7";
+
+    const int mid = gProgressCancelRect.left - 20;
+    uiText(dc, RECT{16, r.top + 6, mid - 340, r.top + 24}, left, kColText, gFontSmall,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    uiText(dc, RECT{(std::max)(mid - 340, 16), r.top + 6, mid, r.top + 24}, right,
+           cancelling ? kColAmber : kColCyan, gFontSmall,
+           DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    // --- line 2: the bar itself ---
+    const RECT track{16, r.top + 31, mid, r.top + 39};
+    uiRound(dc, track, kColBg, kColLine, 4);
+    if (known && tp.total > 0 && tp.done > 0) {
+        double frac = static_cast<double>(tp.done) / static_cast<double>(tp.total);
+        if (frac > 1.0) frac = 1.0;
+        const int fillW = static_cast<int>((track.right - track.left - 2) * frac);
+        if (fillW > 0) {
+            RECT fill{track.left + 1, track.top + 1, track.left + 1 + fillW, track.bottom - 1};
+            uiFill(dc, fill, cancelling ? kColAmber : kColEmerald);
+        }
+    } else {
+        // Unknown total: no invented bar. Three travelling dots say "working, size not known yet".
+        const int64_t t = nowMs() / 400 % 3;
+        for (int i = 0; i <= static_cast<int>(t); ++i) {
+            uiFill(dc, RECT{track.left + 3 + i * 8, track.top + 2, track.left + 9 + i * 8, track.bottom - 2},
+                   kColEmerald);
+        }
+    }
+}
+
 static void uiPaintStatus(HDC dc, const UiLayout& L) {
     uiFill(dc, L.status, kColChrome);
     uiLine(dc, 0, L.status.top, L.cx, L.status.top, kColLine);
@@ -8284,7 +9198,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
 
         case WM_TIMER:
-            if (wParam == 1) { uiTickAutoLink(hwnd); return 0; }
+            if (wParam == 1) {
+                uiTickAutoLink(hwnd);
+                // The band changes how much room the panes have, so the layout is recomputed on the
+                // tick where a transfer starts or ends rather than only on WM_SIZE.
+                if (gLayout.hasProgress != progressActive()) {
+                    gLayout = uiComputeLayout(hwnd);
+                }
+                // A live transfer repaints once a second, on the same tick as the link check, so
+                // the byte count on screen is driven by a clock rather than by luck.
+                if (progressActive()) InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (wParam == 2) {
                 // toast lifetime expired
                 gMainToast.clear();
@@ -8347,6 +9272,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             } else {
                 uiPaintAboutTab(dc, gLayout);
             }
+            uiPaintProgress(dc, gLayout);
             uiPaintStatus(dc, gLayout);
             uiPaintToast(dc, gLayout);
 
@@ -8401,6 +9327,19 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
             const UiHit h = uiHitTest(gLayout, x, y);
             SetFocus(hwnd);
+            // Cancel is checked before the generic hit test so the band always owns its own button.
+            // Cancelling does not throw anything away: whatever the far end confirmed stays, and the
+            // next attempt resumes from there - which is the whole point of the chunked protocol.
+            if (gLayout.hasProgress) {
+                RECT cancelRc = gProgressCancelRect;
+                if (cancelRc.right > cancelRc.left && PtInRect(&cancelRc, POINT{x, y})) {
+                    if (!gCancelTransfer.exchange(true)) {
+                        uiToast(L"Cancelling — the bytes already confirmed are kept, so this transfer resumes.", 4200);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+            }
             if (h.kind == HIT_TAB) {
                 if (gTab != h.id) { gTab = h.id; InvalidateRect(hwnd, nullptr, FALSE); }
                 return 0;

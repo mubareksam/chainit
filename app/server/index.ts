@@ -15,9 +15,11 @@ import {
   isEditableTextFile,
   listDirectory,
   listVolumes,
+  parseRangeHeader,
   renameVfsItem,
   resolveSafePath,
   servedLetters,
+  sha256FileSync,
   toVfsItem,
 } from './vfsService.js';
 import { handleWebDavRequest } from './webdavHandler.js';
@@ -346,10 +348,10 @@ app.post('/api/sibling/update', (req, res) => {
   res.json(engine.getSnapshot());
 });
 
-app.post('/api/approvals/:id/resolve', (req, res) => {
+app.post('/api/approvals/:id/resolve', async (req, res) => {
   try {
     const accept = Boolean(req.body?.accept);
-    const result = engine.resolveApproval(req.params.id, accept);
+    const result = await engine.resolveApproval(req.params.id, accept);
     res.json({ ...result, snapshot: engine.getSnapshot() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Approval error' });
@@ -469,32 +471,104 @@ app.get('/api/vfs/:target/raw', (req, res) => {
       res.status(404).send('File not found');
       return;
     }
-    res.setHeader('Content-Type', getMimeType(resolved.fullPath));
     const explicitSave = req.query.download === '1';
+    const baseName = path.basename(resolved.fullPath);
+    const startedMs = Date.now();
+    const sizeBytes = fs.statSync(resolved.fullPath).size;
+
+    // Mirrors the native engine's sendLocalFileRanged: the phone pulls a large file as many ranged
+    // pieces, each with its own deadline, retry and digest, so a Bluetooth link that drops at 70%
+    // costs 30% and not the file. Without this the preview could not exercise that protocol at all.
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const range = parseRangeHeader(rangeHeader, sizeBytes);
+
+    res.setHeader('Content-Type', getMimeType(resolved.fullPath));
+    res.setHeader('Accept-Ranges', 'bytes');
     if (explicitSave) {
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${encodeURIComponent(path.basename(resolved.fullPath))}"`
+        `attachment; filename="${encodeURIComponent(baseName)}"`
       );
     }
-    const startedMs = Date.now();
-    const sizeBytes = fs.statSync(resolved.fullPath).size;
+
+    if (range.unsatisfiable) {
+      res.setHeader('Content-Range', `bytes */${sizeBytes}`);
+      res
+        .status(416)
+        .send(`the requested range starts past the end of ${baseName}, which is ${sizeBytes} bytes`);
+      return;
+    }
+
+    const length = sizeBytes > 0 ? range.end - range.start + 1 : 0;
+    if (range.partial) {
+      res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${sizeBytes}`);
+    }
+    if (req.headers['x-chainit-want-file-sha'] === '1') {
+      const whole = sha256FileSync(resolved.fullPath);
+      if (whole) res.setHeader('X-ChainIt-File-Sha256', whole);
+    }
+    // Content-Length is set on purpose, even for the streamed path. Node would otherwise fall back to
+    // chunked encoding, and a client that cannot see a promised length cannot tell a complete body
+    // from a truncated one - which is exactly the check that keeps a dropped link from being reported
+    // as a saved file.
+    res.setHeader('Content-Length', String(length));
+
+    // The phone reports its own assembly with `complete` (bytes it confirmed) and `ms` (wall time it
+    // took). Those are the numbers recorded, because a per-piece record would put one row per 2 MiB
+    // into the Recent list - a 4 GB video as 2048 entries, each claiming to be the file.
+    const completeParam = Number(req.query.complete || 0);
+    const msParam = Number(req.query.ms || 0);
+    const phoneFinished = completeParam > 0 && msParam > 0;
     res.on('finish', () => {
       // Only an explicit save counts as a share. The phone also fetches /raw to preview images, and
       // recording every look would bury the files somebody actually took.
       if (!explicitSave || target !== 'pc') return;
+      if (range.partial && !phoneFinished) return;
+      const bytes = phoneFinished ? completeParam : length;
+      const elapsedMs = phoneFinished ? msParam : Math.max(1, Date.now() - startedMs);
+      if (bytes <= 0) return;
       engine.recordSharedFile({
         op: 'download',
         direction: 'pc_to_phone',
-        label: path.basename(resolved.fullPath),
-        bytes: sizeBytes,
-        startedMs,
+        label: baseName,
+        bytes,
+        startedMs: Date.now() - elapsedMs,
         source: 'phone-download',
         virtualPath: resolved.virtualPath,
         localPath: resolved.fullPath,
       });
     });
-    fs.createReadStream(resolved.fullPath).pipe(res);
+
+    // A piece small enough to hold is hashed before it goes out, so the peer can verify exactly the
+    // bytes it asked for; every chunk in the v2 protocol is 256 KiB or 2 MiB. A whole large file is
+    // streamed and never buffered.
+    const kServeBufferBytes = 8 * 1024 * 1024;
+    if (length <= kServeBufferBytes) {
+      const buf = Buffer.alloc(length);
+      let got = 0;
+      if (length > 0) {
+        const fd = fs.openSync(resolved.fullPath, 'r');
+        try {
+          got = fs.readSync(fd, buf, 0, length, range.start);
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+      if (got < length) {
+        // The file changed between measuring and reading it. Say so rather than send a body shorter
+        // than the Content-Length just promised.
+        res.removeHeader('Content-Length');
+        res.status(500).send(`${baseName} changed while it was being read (${got} of ${length} bytes)`);
+        return;
+      }
+      if (length > 0) {
+        res.setHeader('X-ChainIt-Chunk-Sha256', crypto.createHash('sha256').update(buf).digest('hex'));
+      }
+      res.status(range.partial ? 206 : 200).end(buf);
+      return;
+    }
+    res.status(range.partial ? 206 : 200);
+    fs.createReadStream(resolved.fullPath, { start: range.start, end: range.end }).pipe(res);
   } catch (err) {
     res.status(400).send(err instanceof Error ? err.message : 'Failed to read file');
   }
@@ -556,7 +630,7 @@ app.put('/api/vfs/:target/text', (req, res) => {
   }
 });
 
-app.post('/api/vfs/transfer', (req, res) => {
+app.post('/api/vfs/transfer', async (req, res) => {
   try {
     const { op, fromTarget, fromPaths, toTarget, toDir } = req.body as {
       op: 'copy' | 'move';
@@ -569,17 +643,64 @@ app.post('/api/vfs/transfer', (req, res) => {
       res.status(400).json({ error: 'No source items specified.' });
       return;
     }
-    const outcome = engine.performVfsTransfer({
+    const outcome = await engine.performVfsTransfer({
       op: op === 'move' ? 'move' : 'copy',
       fromTarget: parseDriveTarget(fromTarget),
       fromPaths,
       toTarget: parseDriveTarget(toTarget),
       toDir: toDir || '/',
     });
-    res.json({ ...outcome, snapshot: engine.getSnapshot() });
+    // A transfer that moved nothing is a failure, and it is a failure at the HTTP layer too. A 200
+    // with `status:"failed"` in the body is how a client that only checks the status code tells the
+    // user the copy worked. 502 says the far end did not take it - and the body still carries the
+    // verdict, the confirmed byte count and the reason, so the non-200 hides nothing.
+    const failed = outcome.status === 'failed';
+    const problems = outcome.problems || [];
+    res.status(failed ? 502 : 200).json({
+      ...outcome,
+      ...(failed && problems.length > 0 ? { error: problems[0] } : {}),
+      snapshot: engine.getSnapshot(),
+    });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Transfer failed' });
   }
+});
+
+/**
+ * Stops the transfer in flight.
+ *
+ * Cancelling is not the same as failing, and it is not the same as succeeding: the engine stops after
+ * the chunk already in flight, keeps what the far end confirmed, and reports `failed` with a sentence
+ * that says a person stopped it. Keeping the confirmed bytes is what makes the next attempt a resume
+ * rather than a restart, so a cancel over Bluetooth costs the chunk in flight and not the file.
+ *
+ * 409 when nothing is in flight, because "cancelled" would be a claim about work that was not
+ * happening.
+ */
+app.post('/api/transfer/cancel', (req, res) => {
+  const cancelled = engine.requestTransferCancel();
+  const snapshot = engine.getSnapshot();
+  if (!cancelled) {
+    res.status(409).json({
+      ok: false,
+      cancelled: false,
+      error: 'No transfer is in flight to cancel.',
+      transferProgress: snapshot.transferProgress,
+      snapshot,
+    });
+    return;
+  }
+  engine.addLog(
+    'VFS',
+    'Cancel requested',
+    'Stopping after the chunk in flight. What the far end already confirmed is kept, so the next attempt resumes instead of restarting.'
+  );
+  res.json({
+    ok: true,
+    cancelled: true,
+    transferProgress: snapshot.transferProgress,
+    snapshot,
+  });
 });
 
 app.post('/api/vfs/:target/mkdir', (req, res) => {

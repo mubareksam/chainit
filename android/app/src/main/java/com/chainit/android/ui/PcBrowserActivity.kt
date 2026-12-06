@@ -1261,7 +1261,7 @@ class PcBrowserActivity : Activity() {
                     val now = System.currentTimeMillis()
                     if (now - lastProgressPostMs > 180L) {
                         lastProgressPostMs = now
-                        ui.post { busyText.text = "Saving ${item.name} — ${PcVfsClient.humanSize(bytes)}" }
+                        ui.post { busyText.text = "Saving ${item.name} — ${PcVfsClient.progressOf(bytes, item.sizeBytes)}" }
                     }
                 }
                 if (result.ok) {
@@ -1303,7 +1303,7 @@ class PcBrowserActivity : Activity() {
                 val now = System.currentTimeMillis()
                 if (now - lastProgressPostMs > 180L) {
                     lastProgressPostMs = now
-                    ui.post { busyText.text = "Saving ${item.name} — ${PcVfsClient.humanSize(bytes)}" }
+                    ui.post { busyText.text = "Saving ${item.name} — ${PcVfsClient.progressOf(bytes, item.sizeBytes)}" }
                 }
             }
             ui.post {

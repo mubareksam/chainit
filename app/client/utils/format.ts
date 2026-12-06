@@ -1,4 +1,9 @@
-import { DriveTarget, EnvironmentSimulation, PcVolume } from '../../shared/types';
+import {
+  DriveTarget,
+  EnvironmentSimulation,
+  PcVolume,
+  TransferProgress,
+} from '../../shared/types';
 
 export function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
@@ -180,4 +185,84 @@ export function isImageMime(mime: string, ext: string): boolean {
     mime.startsWith('image/') ||
     ['.svg', '.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext.toLowerCase())
   );
+}
+
+// ---------------------------------------------------------------------------
+// Live transfer wording (v2.0.0)
+//
+// Every one of these reads a number the engine measured. Where a number does not
+// exist - a folder whose children have not all been walked, a rate before the
+// first chunk lands - the label is empty or says so, because a percentage with an
+// invented denominator is a lie with a decimal point on it.
+// ---------------------------------------------------------------------------
+
+/** What the engine is doing right now, as a phrase rather than a state name. */
+export function progressStageLabel(tp: TransferProgress): string {
+  switch (tp.stage) {
+    case 'hashing':
+      return 'hashing the file';
+    case 'sending':
+      return 'sending';
+    case 'receiving':
+      return 'receiving';
+    case 'resuming':
+      return 'resuming';
+    case 'verifying':
+      return 'verifying what landed';
+    case 'completed':
+      return 'completed';
+    case 'partial':
+      return 'partially completed';
+    case 'failed':
+      return 'failed';
+    case 'cancelled':
+      return 'cancelled';
+    default:
+      return '';
+  }
+}
+
+/** "12.4 MB of 96.0 MB", or "12.4 MB moved" when the total is genuinely unknown. */
+export function progressBytesLabel(tp: TransferProgress): string {
+  if (tp.totalBytes > 0) return `${formatBytes(tp.bytesConfirmed)} of ${formatBytes(tp.totalBytes)}`;
+  return `${formatBytes(tp.bytesConfirmed)} moved`;
+}
+
+/** Empty until a chunk has landed: a rate before the first confirmation is a guess. */
+export function progressRateLabel(tp: TransferProgress): string {
+  if (!(tp.rateMBps > 0.005)) return '';
+  return `${tp.rateMBps.toFixed(2)} MB/s measured`;
+}
+
+export function progressEtaLabel(tp: TransferProgress): string {
+  if (tp.etaMs == null || tp.etaMs <= 0) return '';
+  const sec = Math.round(tp.etaMs / 1000);
+  if (sec < 90) return `${sec} s left`;
+  if (sec < 5400) return `${Math.round(sec / 60)} min left`;
+  return `${(sec / 3600).toFixed(1)} h left`;
+}
+
+/** What the link cost: chunks asked for again, and times the engine re-anchored to the far end. */
+export function progressCostLabel(tp: TransferProgress): string {
+  const parts: string[] = [];
+  if (tp.retries > 0) parts.push(`${tp.retries} chunk(s) retried`);
+  if (tp.resumes > 0) parts.push(`resumed ${tp.resumes}\u00D7`);
+  return parts.join(' \u00B7 ');
+}
+
+/** The chunk pipeline actually in use - the transport decides it, not the file. */
+export function progressPipelineLabel(tp: TransferProgress): string {
+  if (tp.chunkBytes <= 0) return '';
+  return `${formatBytes(tp.chunkBytes)} chunks over ${tp.transport || 'the active link'}`;
+}
+
+/**
+ * Whether the band should be on screen at all.
+ *
+ * A finished transfer keeps its ledger in the snapshot (that is how a test client asks what
+ * happened), so the band shows only while `active` is true - otherwise the last transfer's numbers
+ * would sit above the status bar forever looking like work in progress.
+ */
+export function progressVisible(tp: TransferProgress | undefined): boolean {
+  return Boolean(tp && tp.active);
 }

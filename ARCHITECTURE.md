@@ -1007,3 +1007,213 @@ that ends with the filename, and a rate consistent with its own `bytes`/`duratio
 a `phone-download` entry whose duration is real and non-zero; `/api/pc/reveal` resolves a
 real path and 404s on a missing one; `history/clear` reports how many entries went and leaves the list empty; and the
 snapshot carries the five battery fields, `pcVolumes[]` and `allowOtherDrives`.
+
+---
+
+## 11. Transfers That Survive the Link: Chunked, Resumable, Verified (v2.0.0)
+
+§6 made the **PC←phone** direction fast. v2.0.0 is about the other three directions, and about a
+property none of them had: a transfer that is interrupted is a transfer that *continues*, not one
+that starts again.
+
+The defects it replaces were all the same shape — one request, one deadline, the whole file in RAM:
+
+| Direction | Before v2.0.0 | Consequence |
+| --- | --- | --- |
+| PC → phone (upload) | `ss << ifs.rdbuf()` then one POST under a 60 s deadline | Needs RAM equal to the file; no progress is possible because there is one step; when the deadline trips — which any large file over RFCOMM does, always — every byte already sent is thrown away |
+| phone → PC (download) | The chunk pipeline was skipped whenever `workers == 1`, i.e. **always over Bluetooth**, and buffered under 120 s | The offline link got the slow path *and* the fragile one |
+| phone pulls a PC file | One request under a single 180 s body deadline | RFCOMM caps a "successful" save at roughly 50 MB. Worse, the Wi‑Fi path never compared the bytes it wrote with the `Content-Length` it was promised, so a link that dropped half-way through a video was reported to the user as **Saved** |
+| PC serves its own file | `ss << ifs.rdbuf()`, `Range` ignored | A 4 GB video cost 4 GB of RAM to send, and the phone had no way to ask for a piece |
+
+### 11.1 Chunk policy: the transport decides, not the file
+
+```text
+chunkBytesFor(endpoint)  = 256 KiB over bt://   |  2 MiB over IP
+workersFor(endpoint)     = 1     over bt://     |  4     over IP
+```
+
+An RFCOMM link is latency-bound and drops without warning, so it gets a small piece: losing one costs
+a quarter of a megabyte rather than the file. It also gets one worker, because a single serialized
+stream is what the radio actually does — four threads would interleave four round trips and measure
+nothing but contention. IP gets big pieces and parallelism, where the cost of a request is negligible
+and the cost of holding it is not.
+
+A chunk deadline is derived from the same fact rather than fixed: `transferChunkTimeoutMs` allows a
+32 KiB/s floor over Bluetooth and 256 KiB/s over IP, plus 8 s, capped at 180 s. A deadline that does
+not scale with the piece is either a false failure on a slow link or an unusable hang on a dead one.
+
+### 11.2 Upload: the phone is the authority on what it holds
+
+```text
+POST /chainit/upload?dir=&filename=&resume=1        (no body)
+  -> 200 {ok, haveBytes, alreadyComplete}            the phone's own part file
+  -> anything else                                   an APK too old to speak v2: single-shot path
+
+POST /chainit/upload?dir=&filename=
+  X-ChainIt-Chunk: 1
+  X-ChainIt-Offset / -Total / -Chunk-Sha256 / -Complete / -File-Sha256
+```
+
+The phone writes each chunk with `RandomAccessFile.seek/write` into `.chainit-part-<name>` — dot-prefixed,
+so it is filtered from every listing and can never be opened as though it were the file. It answers
+`409 + haveBytes` when the offset does not match what it holds, which is how the PC re-anchors after a
+drop instead of guessing; `400` when the offset is past the end; `413` over 2 GiB; `400` on a truncated
+body (nothing is written); `409` on a chunk-digest mismatch; `507` after truncating back to the last
+good offset when a short store runs out of space. Finalising checks the total, hashes the whole file,
+deletes the part on mismatch, and only then renames and asks `MediaScannerConnection` to index it.
+
+The PC keeps its own accounting of **confirmed** bytes — what the phone acknowledged, not what the
+socket accepted — re-anchors on `409`/`400` up to six times, and treats a status-0 reply as a dropped
+link to resume rather than a failed file. `verified` in the result comes only from the phone's own flag.
+
+### 11.3 Download: resumable on both sides of the link
+
+**PC ← phone** (§6's pipeline, now resumable): pieces land in `<dst>.chainit-part` with a sidecar
+`.map` of four lines — `total`, `fileSha` (or `-`), `chunkBytes`, and a `0`/`1` bitmap. The map is
+reused only when every field matches what the phone offers *now*, because a different size or digest
+means a different file and resuming into it would build a corrupt mix that no gate would catch. The
+map is rewritten every 16 chunks and after the worker pool joins, so a crash loses at most 16 chunks
+of bookkeeping and none of the data.
+
+**phone ← PC** (new): `PcVfsClient.download` asks for one byte first, with
+`X-ChainIt-Want-File-Sha: 1`, and learns the size from `Content-Range` and the digest from the reply.
+It then pulls `PULL_CHUNK_BT`/`PULL_CHUNK_LAN` pieces into `dest.chainit-part`, verifies each against
+`X-ChainIt-Chunk-Sha256`, and appends sequentially — so the part file's *length* is the resume point
+and a sidecar of two lines (`total`, digest) is enough to know whether it still belongs to this file.
+Only after the whole-file digest matches does the part file become `dest`.
+
+Capability is gated on `GET /api/app/version` rather than discovered by sending a ranged request,
+because discovering it that way is not safe: a pre-2.0.0 PC ignores `Range` and answers with the
+*entire* file, which the phone would have to read and discard before it knew the answer. For a 4 GB
+video that is 4 GB of radio traffic to learn one fact. An old PC still works — it takes the
+single-request path, which now fails honestly instead of saving a truncated file.
+
+### 11.4 Ranges are honoured exactly, or refused
+
+Both servers implement the same rule, because a 206 whose body starts somewhere other than where its
+`Content-Range` says is silent corruption that the peer can only catch by failing a hash, after
+burning every retry it has:
+
+- `bytes=A-B`, `bytes=A-` → 206 with `Content-Range: bytes A-B/size`
+- `bytes=-N` → the **last** N bytes (the suffix form is not `bytes=0-N`)
+- `bytes=A-B` with `A ≥ size` → **416** with `Content-Range: bytes */size`. Never an empty 206: that
+  is what a stale resume looks like, and an empty 206 lets the peer believe a piece landed
+- `bytes=0-1,4-5` (multi-range) → served **whole as a 200**, never a 206 that quietly drops every
+  range after the first comma
+- `Content-Length` is always stated, even when streaming. Node would otherwise fall back to chunked
+  encoding, and a client that cannot see a promised length cannot tell a complete body from a
+  truncated one — which is precisely the check whose absence let a dropped Wi‑Fi link be reported as
+  a saved file
+
+The phone's file server also `seek`s with `RandomAccessFile` rather than calling `InputStream.skip`,
+which is *permitted* to move fewer bytes than asked and merely returns how many it moved; trusting one
+call starts the body at the wrong offset while the headers promise another. And when a body cannot be
+delivered as promised — the file shrank mid-read — the connection is ended rather than reused, because
+from that byte onwards the framing is wrong and every response after it would be read from the wrong
+place. One shrinking file should not become "Bluetooth is broken".
+
+### 11.5 Hashing is paid for once
+
+v1.9.0 published `X-ChainIt-File-Sha256` on every file response. Combined with chunking that becomes
+quadratic: a 2 GB file at 2 MiB chunks hashes **2 TB**, so the pipeline built to make transfers faster
+would have been far slower than the single request it replaced. Since v2.0.0 the whole-file digest is
+computed for a complete response, or on demand via `X-ChainIt-Want-File-Sha: 1` — sent by the one probe
+that gates the assembled file. Every byte served still carries its own `X-ChainIt-Chunk-Sha256`, so the
+documented guarantee ("every served range carries its SHA-256") is unchanged; only the redundant work
+went away.
+
+### 11.6 The progress ledger
+
+One struct, one mutex, and a rule: **every field is a measured number or it is absent.**
+
+```text
+TransferProgress { active, label, direction, stage, transport, endpoint,
+                   bytesConfirmed, totalBytes, elapsedMs, rateMBps, percent, etaMs,
+                   chunks, chunkBytes, retries, resumes, cancelRequested, note }
+```
+
+`bytesConfirmed` is what the far end acknowledged. `rateMBps` is that count over *this* transfer's own
+clock. `etaMs` is the remainder divided by that rate, and is `null` until a chunk has landed — a rate
+computed from zero bytes is not a slow rate, it is no rate. `percent` is omitted when `totalBytes` is
+not known yet (a folder whose children have not all been walked), and the UI draws a travelling
+highlight instead of a bar: a plausible-looking percentage built on a guessed denominator is worse
+than no percentage.
+
+Chunk progress is broadcast at most every 120 ms — a chunk can land every few milliseconds and no
+client needs each one — but a **stage** change is pushed immediately, because "verifying", a resume and
+a cancel are exactly what the person watching needs to see now, and holding one back until the next
+chunk lands can mean never showing it at all.
+
+The ledger is rendered natively (`uiPaintProgress`, a 48 px band reserved on every tab while a transfer
+is live, with a Cancel button hit-tested before the rest of the UI) and in the web client
+(`TransferBand.tsx`, in real layout space above the footer rather than floating over rows the user is
+reading, and present on all four desktop tabs, the mobile route and the tray mini-panel — the same
+component everywhere, because two widgets reading one ledger will eventually disagree and then neither
+can be trusted). The client also polls while a transfer is in flight or while its WebSocket is down: a
+band frozen at "42% · 3 MB/s" after the socket dropped is a claim about the present that nothing is
+measuring.
+
+### 11.7 Cancel
+
+`POST /api/transfer/cancel` sets a flag the chunk loop checks before each piece; the engine stops after
+the chunk in flight, **keeps what the far end confirmed**, and reports `failed` with a sentence that
+says a person stopped it and how much is held for the resume. 200 when something was cancelled, 409
+when nothing was in flight — "cancelled" would otherwise be a claim about work that was not happening.
+Over Bluetooth a cancel costs the chunk in flight, not the file.
+
+### 11.8 Verdicts, not statuses
+
+`/api/vfs/transfer` answers with one of `completed` / `partial` / `failed` / `awaiting_approval`, plus
+`problems[]`, `movedBytes` and `itemsLanded`. A total failure is **502**, not a 200 with
+`status:"failed"` in the body — a 200 is how a client that only checks the status code tells the user
+the copy worked. The body still carries the verdict, the confirmed byte count and the reason, so the
+non-200 hides nothing. `partial` stays 200, because part of the work did land and the caller needs to
+know which part.
+
+A failed transfer writes **no history row**. The Recent tab is a record of files that moved; a row for
+a file that did not is a lie that survives the failure it describes. A `move` deletes its source only
+after the far end confirms the bytes.
+
+### 11.9 A promotion must not be self-justifying
+
+The BLE → 5 GHz Local Hotspot boost used to be decided *after* a transfer, from
+`Math.max(totalBytes, 512 KiB)`. Two consequences: a 1 KB text file was promoted as "a large transfer
+(512 KB)" — a log sentence describing a file that does not exist — and a transfer that had just
+**failed** still promoted the link on its way out, leaving the user on a hotspot the engine had
+invented for itself. Worse, it rewrote the simulated environment, so an explicitly pinned `bt://`
+endpoint was silently overridden and every later Bluetooth-specific policy stopped applying.
+
+Since v2.0.0 the decision is made **before** the bytes move, from the size that was actually measured,
+and is cleared when nothing is in flight. A Bluetooth endpoint the user pinned by hand is a decision,
+not a suggestion: it is the one link that still works with no internet behind it, so ChainIt does not
+move the user off it. It offers the boost in the log and leaves the link alone.
+
+### 11.10 A build number that cannot drift
+
+`BuildConfig` was a hand-written Kotlin object whose comment claimed `android/build-apk.sh` injected
+it. Nothing did, so it drifted: the manifest said `versionCode 10` while the app told its own user
+"build 7" and offered the updater 7 as the installed code. It is now generated from the same manifest
+`aapt2` stamps into the APK, into the same package, and refuses to build if the manifest has no
+version. A constant that has to be remembered cannot be trusted; this one is derived.
+
+### 11.11 Contract tests
+
+`app/server/selftest.ts` §10 pins the pipeline: the snapshot reports 2 MiB / 4 workers over IP and
+256 KiB / 1 over RFCOMM; a 1.5 MiB probe with the link dropping after 600 KB completes as six chunks
+with `resumes >= 1` and `bytesConfirmed == totalBytes == 1.5 MiB`, and its one history row's
+`effectiveSpeedMBps` is reproducible from its own bytes and duration; a drop that cannot be recovered
+answers **502** with `problems[0]` naming the drop, `movedBytes == 0` and **no** history row; and a
+cancel mid-flight answers 200 on the cancel, 502/`failed` on the transfer, leaves `bytesConfirmed` on
+a chunk boundary, writes no history row, and leaves the source file on the PC.
+
+§11 pins the ranged pull: 206 pieces whose published digest matches the bytes that arrived and which
+reassemble byte-for-byte into the file the PC has; a range past the end refused with 416 and the real
+size; `bytes=-100` returning the **last** 100 bytes; a multi-range request served whole as a 200 with
+no `Content-Range`; `Content-Length` present even on the whole-file reply; and one history row per
+finished pull, carrying the byte count and wall time the phone measured, while the pieces themselves
+record nothing.
+
+Both sections were verified against deliberately broken builds — a chunk policy that ignored the
+transport, a cancel that was ignored, a resume that restarted, a suffix range served from the front, a
+416 answered as an empty 206, and a per-piece history row — and each break was caught by the assertion
+that names it.

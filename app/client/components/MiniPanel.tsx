@@ -15,6 +15,7 @@ import {
 import { SystemSnapshot, TransportId } from '../../shared/types';
 import { api } from '../api/client';
 import { LogoBadge } from './Brand';
+import TransferBand from './TransferBand';
 import { batteryKnown, batteryLabel, batteryTint, batteryTooltip, chargeLabel, formatBytes } from '../utils/format';
 
 /**
@@ -57,6 +58,20 @@ export const MiniPanel: React.FC = () => {
     }
   }, []);
 
+  /** Asks the engine to stop after the chunk in flight; the verdict comes from the engine, not here. */
+  const cancelTransfer = useCallback(async () => {
+    await act('cancel', async () => {
+      const res = await api.cancelTransfer();
+      if (!res.cancelled) {
+        return res.error || 'Nothing is in flight to cancel.';
+      }
+      const tp = res.transferProgress;
+      const kept =
+        tp && tp.bytesConfirmed > 0 ? ` ${formatBytes(tp.bytesConfirmed)} is held, so a retry resumes.` : '';
+      return `Stopping after the chunk in flight.${kept}`;
+    });
+  }, [act]);
+
   const siblingOn = snapshot?.sibling.enabled ?? false;
   const connected = snapshot?.sibling.connected ?? false;
   const zMounted = snapshot?.sibling.zDriveMounted ?? false;
@@ -97,6 +112,14 @@ export const MiniPanel: React.FC = () => {
       </header>
 
       <main className="p-3 space-y-3 flex-1">
+        {/*
+          The same band as the full manager, not a second implementation: two progress widgets reading
+          the same ledger will eventually disagree, and then neither can be trusted. The tray panel is
+          where someone lands *during* a long Bluetooth transfer, so it is exactly where the byte count
+          and the Cancel button have to be.
+        */}
+        <TransferBand progress={snapshot?.transferProgress} onCancel={cancelTransfer} />
+
         {/* Status console */}
         <section className="ci-card-pad space-y-2.5">
           <div className="flex items-center justify-between">
