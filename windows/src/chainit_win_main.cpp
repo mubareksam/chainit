@@ -3350,6 +3350,57 @@ static void handleHttpClient(SOCKET client); // fwd-decl: the RFCOMM listener re
 
 // Enumerates remembered / paired Bluetooth devices straight from the Windows Bluetooth namespace.
 // LUP_CONTAINERS reads the stack cache, so this costs no 12-second inquiry scan and no user prompt.
+/**
+ * Friendly names of the paired devices, endpoint -> name (v3.0.1). Guarded by gBtPairedMtx.
+ *
+ * The lookup below always asked Windows for LUP_RETURN_NAME and then threw the name away, so the Link
+ * tab listed twenty-five bare "bt://AA:BB:..." addresses. A user who could not tell which of those was
+ * their phone had no way to answer the only question that matters when Bluetooth will not connect:
+ * *is the phone paired with this PC at all?* The name turns that card from decoration into diagnosis.
+ */
+/** Defined with the UI's UTF-8 helpers further down; paired-device names arrive wide. */
+static std::string uiWideToUtf8(const std::wstring& in);
+
+static std::map<std::string, std::string> gBtPairedNames;
+
+/**
+ * Ranks a paired device by whether it could plausibly be the ChainIt handset (v3.0.1).
+ *
+ * 0 - the name looks like a phone or a computer. 1 - no idea. 2 - the name looks like audio,
+ * wearable or in-car hardware, which can never answer an RFCOMM service.
+ *
+ * This is a name heuristic and is documented as one: the Winsock container lookup returns an address
+ * and a name, not a class of device, so the name is the only signal available here. It is therefore
+ * used to **order** the sweep and never to exclude from it - a headset whose name happens to contain
+ * "phone" costs one probe, whereas a handset excluded by a clever rule costs the whole link.
+ */
+static int btCandidateRank(const std::string& rawName) {
+    std::string n = rawName;
+    std::transform(n.begin(), n.end(), n.begin(), ::tolower);
+    if (n.empty()) return 1;
+
+    static const char* const kHandset[] = {
+        "galaxy s", "galaxy z", "galaxy a", "pixel", "iphone", "ipad", "redmi", "xiaomi", "poco",
+        "oneplus", "motorola", "moto ", "nokia", "huawei", "honor", "oppo", "vivo", "realme",
+        "infinix", "tecno", "samsung", "phone", "mobile", "handset", "desktop", "laptop",
+        "windows", "surface", "thinkpad", "macbook", " pc", "pc "
+    };
+    for (const char* k : kHandset) {
+        if (n.find(k) != std::string::npos) return 0;
+    }
+
+    static const char* const kNotAPc[] = {
+        "tws", "buds", "bud ", "earbud", "earphone", "headset", "headphone", "airpod", "speaker",
+        "soundbar", "sound", "audio", "watch", "band ", " band", "wh-", "wf-", "linkbuds", "jbl",
+        "bose", "beats", "soundcore", "anker", "hands-free", "handsfree", "car ", " car", "vehicle",
+        "keyboard", "mouse", "gamepad", "controller", "printer", "tv", "display"
+    };
+    for (const char* k : kNotAPc) {
+        if (n.find(k) != std::string::npos) return 2;
+    }
+    return 1;
+}
+
 static std::vector<std::string> enumeratePairedBluetoothDevices() {
     std::vector<std::string> found;
 
@@ -3381,10 +3432,45 @@ static std::vector<std::string> enumeratePairedBluetoothDevices() {
         auto* sa = reinterpret_cast<SOCKADDR_BTH*>(res->lpcsaBuffer->RemoteAddr.lpSockaddr);
         if (!sa || sa->addressFamily != AF_BTH || sa->btAddr == BTH_ADDR_NULL) continue;
         std::string ep = "bt://" + btAddrToString(sa->btAddr);
-        if (std::find(found.begin(), found.end(), ep) == found.end()) found.push_back(ep);
+        // The name was requested from Windows all along and discarded; keeping it is what makes the
+        // Link tab's paired list answer "is my phone even in here?" (v3.0.1).
+        std::string name;
+        if (res->lpszServiceInstanceName) name = uiWideToUtf8(res->lpszServiceInstanceName);
+        if (std::find(found.begin(), found.end(), ep) == found.end()) {
+            found.push_back(ep);
+            {
+                std::lock_guard<std::mutex> lk(gBtPairedMtx);
+                if (name.empty()) gBtPairedNames.erase(ep);
+                else gBtPairedNames[ep] = name;
+            }
+        }
     }
     WSALookupServiceEnd(hLookup);
-    return found;
+
+    /* Order by plausibility before returning (v3.0.1).
+     *
+     * The sweep that consumes this list dials at most six candidates concurrently, and it used to take
+     * the first six in whatever order the container lookup happened to return them. On a PC paired with
+     * twenty-five devices - earbuds, a watch, a car kit, a printer - that is six arbitrary devices, and
+     * the phone may not be among them: Bluetooth then reports "no handset answered" having never dialled
+     * the handset. Sorting is stable within a rank, so the order is reproducible run to run, and nothing
+     * is dropped: a rank-2 device is still dialled if there is room.
+     */
+    std::vector<std::string> ranked[3];
+    {
+        std::lock_guard<std::mutex> lk(gBtPairedMtx);
+        for (const auto& ep : found) {
+            auto it = gBtPairedNames.find(ep);
+            const int r = btCandidateRank(it == gBtPairedNames.end() ? std::string() : it->second);
+            ranked[r < 0 || r > 2 ? 1 : r].push_back(ep);
+        }
+    }
+    std::vector<std::string> ordered;
+    ordered.reserve(found.size());
+    for (int r = 0; r <= 2; ++r) {
+        for (const auto& ep : ranked[r]) ordered.push_back(ep);
+    }
+    return ordered;
 }
 
 // Keeps a native RFCOMM link to the phone warm: paired devices are probed until ChainIt-Android answers
@@ -4851,12 +4937,12 @@ static ShortcutResult createDesktopShortcut() {
 // Tray icon handle (declared early so the updater can drop the icon before it exits).
 static NOTIFYICONDATAW gNid{};
 
-static const char* const kChainItAppVersion = "3.0.0";
+static const char* const kChainItAppVersion = "3.0.1";
 /** Increases with every release (mirrors the APK versionCode). Published on the
  *  File Manager window as the "ChainItBuild" property so that a newly launched
  *  build can tell a *current* resident instance from an *older* one - and take
  *  over from the older one instead of politely handing the user back to it. */
-static const int kChainItBuildNumber = 13;
+static const int kChainItBuildNumber = 14;
 
 static std::vector<std::wstring> updateUrlCandidates() {
     std::vector<std::wstring> urls;
@@ -8766,6 +8852,14 @@ struct UiLinkInfo {
 
 static UiLinkInfo uiLinkInfo() {
     UiLinkInfo s;
+    // Snapshot the paired-device names before taking gState.mtx: enumeratePairedBluetoothDevices
+    // writes them under gBtPairedMtx, and nesting the two locks here would invert the order the
+    // discovery loop takes them in.
+    std::map<std::string, std::string> pairedNames;
+    {
+        std::lock_guard<std::mutex> lk(gBtPairedMtx);
+        pairedNames = gBtPairedNames;
+    }
     {
         std::lock_guard<std::mutex> lk(gState.mtx);
         s.transport = uiUtf8ToWide(gState.activeTransportId);
@@ -8821,7 +8915,17 @@ static UiLinkInfo uiLinkInfo() {
         s.allowOtherDrives = gState.allowOtherDrives;
         s.pcRootLetter = uiUtf8ToWide(pcRootLetter());
         s.recentCount = gState.transfers.size();
-        for (const auto& d : gState.btPairedDevices) s.paired.push_back(uiUtf8ToWide(d));
+        for (const auto& d : gState.btPairedDevices) {
+            // Name first, address second: the address is what ChainIt dials, but the name is what
+            // tells you whether your phone is in the list at all (v3.0.1). `names` was copied under
+            // gBtPairedMtx before this block, so the two locks are never nested.
+            auto it = pairedNames.find(d);
+            if (it != pairedNames.end() && !it->second.empty()) {
+                s.paired.push_back(uiUtf8ToWide(it->second) + L"   " + uiUtf8ToWide(d));
+            } else {
+                s.paired.push_back(uiUtf8ToWide(d) + L"   (no name reported)");
+            }
+        }
         for (const auto& kv : gState.phoneEndpoints) s.lan.push_back(uiUtf8ToWide(kv.second.kind) + L"  " + uiUtf8ToWide(kv.first));
     }
     s.volumeCount = static_cast<int>(enumerateDrives().size());
@@ -9921,6 +10025,13 @@ static void uiPaintLinkTab(HDC dc, const UiLayout& L) {
                L"Pair the phone once in Windows Bluetooth settings and ChainIt dials it directly.",
                kColDim, gFontSmall);
     } else {
+        // v3.0.1: the list is in dialling order, and saying so is the difference between "these are my
+        // paired devices" and "these are the devices ChainIt will try, in this order, and your phone is
+        // not among the first six" - which is the actual answer when Bluetooth will not connect.
+        uiText(dc, RECT{c3.left + 18, yy, c3.right - 18, yy + 20},
+               L"In dialling order \u2014 phones and computers first, audio and wearables last. At most 6 per sweep.",
+               kColFaint, gFontSmall);
+        yy += 20;
         for (size_t i = 0; i < s.paired.size() && yy < c3.bottom - 24; ++i) {
             uiText(dc, RECT{c3.left + 18, yy, c3.right - 18, yy + 20}, L"\u2022  " + s.paired[i], kColText, gFontMono);
             yy += 22;

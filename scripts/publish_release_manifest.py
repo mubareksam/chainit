@@ -108,12 +108,65 @@ def check_pe_version(path: pathlib.Path, version: str) -> list[str]:
     return [f"  {label:<28} VERSIONINFO {want} ({len(found)} resource{'s' if len(found) > 1 else ''})"]
 
 
+# The version is not an argument to be remembered, it is a fact already written down twice in the
+# tree: the Windows binary reports kChainItAppVersion and the APK reports android:versionCode. Both
+# used to have to be repeated on this command line, and both had a hardcoded default that went stale
+# the moment the first release after it shipped - so ./windows/build.sh, which calls this script with
+# no arguments, printed "compiled with the wrong version resource: expected 1.3.0.0" against a correct
+# 3.0.1 binary. A false error in the documented build path is worse than no check at all: it trains
+# everyone to ignore the line, including when it is right. Deriving the defaults makes the check fire
+# only on a real disagreement.
+_CPP = REPO / "windows" / "src" / "chainit_win_main.cpp"
+_MANIFEST_XML = REPO / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
+
+
+def source_version() -> str | None:
+    """The version label the Windows binary is compiled to report, or None if unreadable."""
+    try:
+        text = _CPP.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    hit = re.search(r'kChainItAppVersion\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', text)
+    return hit.group(1) if hit else None
+
+
+def source_version_code() -> int | None:
+    """The versionCode the APK is built with, or None if unreadable."""
+    try:
+        text = _MANIFEST_XML.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    hit = re.search(r'android:versionCode="([0-9]+)"', text)
+    return int(hit.group(1)) if hit else None
+
+
 def main() -> int:
+    derived_version = source_version()
+    derived_code = source_version_code()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="1.3.0", help="human version label (versionName)")
-    parser.add_argument("--code", type=int, default=4, help="Android versionCode")
+    parser.add_argument(
+        "--version",
+        default=derived_version,
+        help="human version label (versionName); defaults to kChainItAppVersion in the Windows source",
+    )
+    parser.add_argument(
+        "--code",
+        type=int,
+        default=derived_code,
+        help="Android versionCode; defaults to android:versionCode in AndroidManifest.xml",
+    )
     parser.add_argument("--channel", default="stable")
     args = parser.parse_args()
+
+    if not args.version or args.code is None:
+        print(
+            "ERROR: could not derive the release version from the sources\n"
+            f"         looked for kChainItAppVersion in {_CPP.relative_to(REPO)}\n"
+            f"         and android:versionCode in {_MANIFEST_XML.relative_to(REPO)}\n"
+            "         pass --version and --code explicitly",
+            file=sys.stderr,
+        )
+        return 1
 
     missing = [p for p in (EXE, APK) if not p.exists()]
     if missing:
@@ -173,6 +226,7 @@ def main() -> int:
     )
 
     print(f"Wrote {MANIFEST.relative_to(REPO)}")
+    print(f"  version={args.version}  apk_version_code={args.code}  (derived from the sources)")
     print(f"  version   {args.version} (code {args.code})")
     print(f"  exe       {EXE.stat().st_size} bytes  {exe_hash}")
     print(f"  apk       {APK.stat().st_size} bytes  {apk_hash}")

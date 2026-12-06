@@ -23,7 +23,9 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -70,6 +72,20 @@ object PcVfsClient {
      * it is not.
      */
     private const val BT_WALK_BUDGET_MS = 16000
+
+    /**
+     * How many paired devices are dialled at once, and how long each gets (v3.0.1).
+     *
+     * The walk used to be serial with a 12 s per-device budget against a 16 s ceiling, which is
+     * arithmetic that cannot work: the first device consumed the whole budget and the second got the
+     * three seconds left over. On a phone paired with 25 devices - earbuds, a watch, a car kit, two
+     * laptops - the PC was almost never reached at all, and the failure named whichever headset
+     * happened to be second in the list. Probing several devices at once means the wall clock covers
+     * the whole candidate set instead of the first two, and a radio serializes ACL page attempts
+     * anyway, so concurrency buys coverage rather than speed.
+     */
+    private const val BT_PROBE_CONCURRENCY = 4
+    private const val BT_PROBE_CONNECT_MS = 6000
 
     /** Largest response held in memory (list / text / JSON answers are all far smaller). */
     private const val MAX_MEMORY_BODY = 24L * 1024 * 1024
@@ -1349,37 +1365,245 @@ object PcVfsClient {
 
         runCatching { adapter.cancelDiscovery() }
 
-        var lastProblem = "no paired PC answered ChainIt's Bluetooth service"
-        // The PC this phone has already spoken to goes first. With several paired devices the old
-        // order made a Bluetooth request cost one failed connect per wrong device before it even
-        // reached the right one.
+        /* v3.0.1: rank the paired list before dialling any of it.
+         *
+         * A phone paired with 25 devices is paired with earbuds, a watch, a car kit and a printer
+         * before it is paired with a PC, and not one of those can ever answer ChainIt's RFCOMM
+         * service. Dialling them was not merely slow - with a serial walk and a wall-clock ceiling it
+         * is what stopped the PC from being reached at all. So candidates are ordered by whether they
+         * could plausibly answer, and several are dialled at once so the ceiling covers the whole
+         * candidate set instead of the first two entries in whatever order Android happened to return.
+         */
         val knownPc = BluetoothRfcommTransport.rememberedPcAddress(context)
-        val ordered = ArrayList<BluetoothDevice>()
+        val tier0 = ArrayList<BluetoothDevice>()
+        val tier1 = ArrayList<BluetoothDevice>()
+        val tier2 = ArrayList<BluetoothDevice>()
+        val tier3 = ArrayList<BluetoothDevice>()
         for (device in bonded) {
-            val addr = runCatching { device.address }.getOrNull()?.uppercase()
-            if (knownPc != null && addr == knownPc) ordered.add(0, device) else ordered.add(device)
+            val ranked = btCandidateTier(device, knownPc)
+            if (ranked.first == 0) tier0.add(device)
+            else if (ranked.first == 1) tier1.add(device)
+            else if (ranked.first == 2) tier2.add(device)
+            else tier3.add(device)
         }
+
         val walkStarted = System.currentTimeMillis()
-        for (device in ordered) {
-            // A2: bound the whole walk, not just each handset. The remembered PC goes first, so when
-            // it is awake this ceiling never bites; when it is not, the user gets an honest answer in
-            // seconds instead of after one BT_CONNECT_MS connect per paired device.
-            val left = BT_WALK_BUDGET_MS - (System.currentTimeMillis() - walkStarted).toInt()
-            if (left < 1500) {
-                lastProblem = "gave up after ${BT_WALK_BUDGET_MS / 1000} s across " +
-                    "${ordered.size} paired device(s): $lastProblem"
-                break
-            }
-            val budget = if (left < BT_CONNECT_MS) left else BT_CONNECT_MS
-            val outcome = btCallDevice(device, method, pathAndQuery, body, bodySource, key, readMs, sink, onUploadProgress, onDownloadProgress, budget, extraHeaders)
-            if (outcome.status > 0) {
-                // It answered: dial this one first from now on.
-                runCatching { device.address }.getOrNull()?.let { BluetoothRfcommTransport.rememberPcAddress(context, it) }
+        val dialled = AtomicInteger(0)
+        val failures = ArrayList<String>()
+
+        // The remembered PC goes first and alone, with a full budget: it is the overwhelmingly likely
+        // answer, and racing it against two dozen headsets would only cost it radio time.
+        if (tier0.isNotEmpty()) {
+            val device = tier0[0]
+            dialled.incrementAndGet()
+            val res = btOpenSocket(device, BT_CONNECT_MS)
+            val sock = res.first
+            if (sock != null) {
+                val outcome = btCallDevice(device, method, pathAndQuery, body, bodySource, key, readMs,
+                    sink, onUploadProgress, onDownloadProgress, BT_CONNECT_MS, extraHeaders, sock)
+                if (outcome.status > 0) {
+                    runCatching { device.address }.getOrNull()
+                        ?.let { BluetoothRfcommTransport.rememberPcAddress(context, it) }
+                }
                 return outcome
             }
-            if (outcome.problem != null) lastProblem = outcome.problem ?: lastProblem
+            synchronized(failures) { failures.add("${deviceLabel(device)} (the remembered PC) ${res.second}") }
         }
-        return Outcome(problem = lastProblem)
+
+        // Then every plausible computer at once, then the devices whose class is unknown, then - only
+        // if nothing else answered - the ones that are almost certainly not a PC.
+        val batches = ArrayList<ArrayList<BluetoothDevice>>()
+        batches.add(tier1)
+        batches.add(tier2)
+        batches.add(tier3)
+        for (batch in batches) {
+            if (batch.isEmpty()) continue
+            val wall = BT_WALK_BUDGET_MS - (System.currentTimeMillis() - walkStarted).toInt()
+            if (wall < 800) break
+            val found = btProbeBatch(batch, wall, BT_PROBE_CONNECT_MS, failures, dialled)
+            if (found != null) {
+                val device = found.first
+                val outcome = btCallDevice(device, method, pathAndQuery, body, bodySource, key, readMs,
+                    sink, onUploadProgress, onDownloadProgress, BT_PROBE_CONNECT_MS, extraHeaders, found.second)
+                if (outcome.status > 0) {
+                    // It answered: dial this one first from now on.
+                    runCatching { device.address }.getOrNull()
+                        ?.let { BluetoothRfcommTransport.rememberPcAddress(context, it) }
+                }
+                return outcome
+            }
+        }
+
+        /* An honest accounting.
+         *
+         * "Gave up after 16 s across 25 paired device(s)" used to describe a walk that had dialled two
+         * of them - which sends everybody, user and maintainer alike, looking for a problem with the
+         * 23 that were never touched. What is reported now is what actually happened: how many were
+         * dialled, how long it took, whether the ceiling bit, and the first refusal verbatim.
+         */
+        val dialledCount = dialled.get()
+        val seconds = (System.currentTimeMillis() - walkStarted).toInt() / 1000
+        val ceiling = if (BT_WALK_BUDGET_MS - (System.currentTimeMillis() - walkStarted).toInt() < 800) {
+            " (hit the ${BT_WALK_BUDGET_MS / 1000} s ceiling)"
+        } else {
+            ""
+        }
+        val lastResort = if (tier3.isNotEmpty()) {
+            "; ${tier3.size} report as audio/wearable/phone hardware and were dialled last"
+        } else {
+            ""
+        }
+        /* The single most useful thing this sentence can say.
+         *
+         * "No PC answered" sends the user to check ChainIt on the PC. But when nothing in the paired
+         * list reports as a computer and no PC has ever been remembered, the PC is not paired with this
+         * phone at all - no amount of checking the PC will help, and the fix is one trip to Windows
+         * Bluetooth settings. Saying that is the difference between a diagnostic and a shrug.
+         */
+        val nothingPlausible = tier1.isEmpty() && tier0.isEmpty() && knownPc == null
+        val pairingHint = if (nothingPlausible) {
+            " None of the ${bonded.size} paired device(s) reports itself as a computer, and this phone has " +
+                "never reached a PC over Bluetooth - so the PC is probably not paired yet. On the PC: " +
+                "Settings > Bluetooth & devices > Add device, pair this phone, then keep ChainIt open there."
+        } else {
+            ""
+        }
+        val firstRefusal = synchronized(failures) { if (failures.isEmpty()) "" else failures[0] }
+        val refusalNote = if (firstRefusal.isEmpty()) "" else ". First refusal: $firstRefusal"
+        return Outcome(
+            problem = "no PC answered ChainIt's Bluetooth service - dialled $dialledCount of " +
+                "${bonded.size} paired device(s) in ${seconds}s$ceiling$lastResort$refusalNote$pairingHint"
+        )
+    }
+
+    /**
+     * Ranks one paired device by whether it could plausibly be the PC (v3.0.1).
+     *
+     * Delegates to [BluetoothRfcommTransport.deviceTier] so both dialling paths - this browser client
+     * and the share-to-PC push - order candidates the same way. Two copies of this ordering would
+     * drift, and the drift would present as "Bluetooth works from one screen and not the other".
+     */
+    @SuppressLint("MissingPermission")
+    private fun btCandidateTier(device: BluetoothDevice, knownPc: String?): Pair<Int, String> =
+        Pair(BluetoothRfcommTransport.deviceTier(device, knownPc),
+             BluetoothRfcommTransport.tierReason(device))
+
+    /**
+     * Opens an RFCOMM socket to one device, or says why it could not.
+     *
+     * Extracted from the request path so the same strategy chain can run against several devices at
+     * once. `connect()` blocks for as long as the radio likes against a paired device that is asleep
+     * or out of range, and running those waits one after another is exactly what used to spend the
+     * whole budget on the first candidate and leave the second with the remainder.
+     */
+    @SuppressLint("MissingPermission")
+    private fun btOpenSocket(device: BluetoothDevice, budgetMs: Int): Pair<BluetoothSocket?, String> {
+        val started = System.currentTimeMillis()
+        val connected = AtomicReference<BluetoothSocket?>(null)
+        val dialError = AtomicReference<String?>(null)
+        val dialer = Thread {
+            val attempts = ArrayList<String>()
+            for (entry in BluetoothRfcommTransport.rfcommStrategies(device)) {
+                if (System.currentTimeMillis() - started > budgetMs) break
+                val candidate = entry.second()
+                if (candidate == null) {
+                    attempts.add("${entry.first}: no socket")
+                    continue
+                }
+                try {
+                    candidate.connect()
+                    connected.set(candidate)
+                    return@Thread
+                } catch (t: Throwable) {
+                    attempts.add("${entry.first}: ${t.javaClass.simpleName}")
+                    runCatching { candidate.close() }
+                }
+            }
+            dialError.set(if (attempts.isEmpty()) "no strategy was tried" else attempts.last())
+        }
+        dialer.isDaemon = true
+        dialer.name = "ChainItBtDial"
+        dialer.start()
+        runCatching { dialer.join(budgetMs.toLong()) }
+        if (dialer.isAlive) {
+            runCatching { connected.get()?.close() }
+            return Pair(null, "did not accept the Bluetooth link within ${budgetMs / 1000} s")
+        }
+        val sock = connected.get()
+        if (sock == null) {
+            return Pair(null, "refused ChainIt's Bluetooth service (${dialError.get() ?: "no channel answered"})")
+        }
+        return Pair(sock, "")
+    }
+
+    /**
+     * Dials a batch of candidates in waves of [BT_PROBE_CONCURRENCY] and returns the first that
+     * answers, with its socket still open.
+     *
+     * Concurrent rather than serial because the waits are the cost, not the CPU: four blocked
+     * `connect()` calls finish in roughly the time one does. Bounded because a radio only pages so
+     * many devices at once, and 25 simultaneous ACL attempts would slow each other down past the
+     * point where any of them succeed.
+     */
+    @SuppressLint("MissingPermission")
+    private fun btProbeBatch(
+        batch: List<BluetoothDevice>,
+        wallBudgetMs: Int,
+        perDeviceMs: Int,
+        failures: MutableList<String>,
+        dialled: AtomicInteger
+    ): Pair<BluetoothDevice, BluetoothSocket>? {
+        if (batch.isEmpty()) return null
+        val winner = AtomicReference<Pair<BluetoothDevice, BluetoothSocket>?>(null)
+        val abandoned = AtomicBoolean(false)
+        val deadline = System.currentTimeMillis() + wallBudgetMs
+        var index = 0
+
+        while (index < batch.size && winner.get() == null) {
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 200L) break
+            val wave = ArrayList<Thread>()
+            var launched = 0
+            while (index < batch.size && launched < BT_PROBE_CONCURRENCY) {
+                val device = batch[index]
+                index += 1
+                launched += 1
+                val budget = (if (left < perDeviceMs.toLong()) left else perDeviceMs.toLong()).toInt()
+                val worker = Thread {
+                    dialled.incrementAndGet()
+                    val res = btOpenSocket(device, budget)
+                    val sock = res.first
+                    if (sock != null) {
+                        // Only one socket may carry the request: a second connection would race the
+                        // first for the same body, so the loser closes immediately.
+                        val previous = winner.getAndSet(Pair(device, sock))
+                        if (previous != null || abandoned.get()) runCatching { sock.close() }
+                    } else {
+                        synchronized(failures) { failures.add("${deviceLabel(device)} ${res.second}") }
+                    }
+                }
+                worker.isDaemon = true
+                worker.name = "ChainItBtProbe"
+                wave.add(worker)
+            }
+            for (worker in wave) worker.start()
+            for (worker in wave) {
+                if (winner.get() != null) break
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) break
+                runCatching { worker.join(remaining) }
+            }
+        }
+
+        val found = winner.get()
+        if (found != null) return found
+
+        // Nothing won. Any worker still dialling has nowhere to hand its socket, so it is told to
+        // close it rather than leak an RFCOMM channel against a device nobody will ever use.
+        abandoned.set(true)
+        val late = winner.getAndSet(null)
+        if (late != null) runCatching { late.second.close() }
+        return null
     }
 
     @SuppressLint("MissingPermission")
@@ -1395,49 +1619,55 @@ object PcVfsClient {
         onUploadProgress: ((Long, Long) -> Unit)?,
         onDownloadProgress: ((Long) -> Unit)?,
         connectBudgetMs: Int = BT_CONNECT_MS,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        preopened: BluetoothSocket? = null
     ): Outcome {
         val started = System.currentTimeMillis()
         var sock: BluetoothSocket? = null
         try {
-            // connect() can block for tens of seconds against a radio that is paired but asleep, so
-            // the whole strategy chain runs on a worker with one deadline: the user gets an answer,
-            // never a hang. Secure service record first, then the insecure variant, then explicit
-            // channels - because a Windows-published record is exactly what the secure API often
-            // refuses, and "no RFCOMM channel could be opened" used to be the end of the story.
-            val connected = AtomicReference<BluetoothSocket?>(null)
-            val dialError = AtomicReference<String?>(null)
-            val dialer = Thread {
-                val attempts = ArrayList<String>()
-                for (entry in BluetoothRfcommTransport.rfcommStrategies(device)) {
-                    if (System.currentTimeMillis() - started > connectBudgetMs) break
-                    val candidate = entry.second()
-                    if (candidate == null) {
-                        attempts.add("${entry.first}: no socket")
-                        continue
-                    }
-                    try {
-                        candidate.connect()
-                        connected.set(candidate)
-                        return@Thread
-                    } catch (t: Throwable) {
-                        attempts.add("${entry.first}: ${t.javaClass.simpleName}")
-                        runCatching { candidate.close() }
-                    }
-                }
-                dialError.set(if (attempts.isEmpty()) "no strategy was tried" else attempts.last())
-            }
-            dialer.isDaemon = true
-            dialer.name = "ChainItBtDial"
-            dialer.start()
-            dialer.join(connectBudgetMs.toLong())
-            if (dialer.isAlive) {
-                runCatching { connected.get()?.close() }
-                return Outcome(problem = "${deviceLabel(device)} did not accept the Bluetooth link within ${connectBudgetMs / 1000} s")
-            }
-            sock = connected.get()
+            // A socket the caller already dialled (v3.0.1). Discovery now happens in parallel across
+            // candidates, so the winner arrives here connected and must not be dialled a second time.
+            if (preopened != null) sock = preopened
             if (sock == null) {
-                return Outcome(problem = "${deviceLabel(device)} refused ChainIt's Bluetooth service (${dialError.get() ?: "no channel answered"})")
+                // connect() can block for tens of seconds against a radio that is paired but asleep, so
+                // the whole strategy chain runs on a worker with one deadline: the user gets an answer,
+                // never a hang. Secure service record first, then the insecure variant, then explicit
+                // channels - because a Windows-published record is exactly what the secure API often
+                // refuses, and "no RFCOMM channel could be opened" used to be the end of the story.
+                val connected = AtomicReference<BluetoothSocket?>(null)
+                val dialError = AtomicReference<String?>(null)
+                val dialer = Thread {
+                    val attempts = ArrayList<String>()
+                    for (entry in BluetoothRfcommTransport.rfcommStrategies(device)) {
+                        if (System.currentTimeMillis() - started > connectBudgetMs) break
+                        val candidate = entry.second()
+                        if (candidate == null) {
+                            attempts.add("${entry.first}: no socket")
+                            continue
+                        }
+                        try {
+                            candidate.connect()
+                            connected.set(candidate)
+                            return@Thread
+                        } catch (t: Throwable) {
+                            attempts.add("${entry.first}: ${t.javaClass.simpleName}")
+                            runCatching { candidate.close() }
+                        }
+                    }
+                    dialError.set(if (attempts.isEmpty()) "no strategy was tried" else attempts.last())
+                }
+                dialer.isDaemon = true
+                dialer.name = "ChainItBtDial"
+                dialer.start()
+                dialer.join(connectBudgetMs.toLong())
+                if (dialer.isAlive) {
+                    runCatching { connected.get()?.close() }
+                    return Outcome(problem = "${deviceLabel(device)} did not accept the Bluetooth link within ${connectBudgetMs / 1000} s")
+                }
+                sock = connected.get()
+                if (sock == null) {
+                    return Outcome(problem = "${deviceLabel(device)} refused ChainIt's Bluetooth service (${dialError.get() ?: "no channel answered"})")
+                }
             }
 
             // The PC reads a fixed Content-Length, so the length must be known before dialling in.

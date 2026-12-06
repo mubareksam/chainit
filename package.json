@@ -9,7 +9,10 @@
     "build": "vite build",
     "start": "tsx app/server/index.ts",
     "dev": "vite build && tsx app/server/index.ts",
-    "test:api": "tsx app/server/selftest.ts"
+    "test:api": "tsx app/server/selftest.ts",
+    "test:policy": "python3 scripts/check_bluetooth_dial_policy.py",
+    "test:sabotage": "python3 scripts/sabotage_bluetooth_dial_policy.py",
+    "test:all": "npm run test:policy && npm run test:api"
   },
   "dependencies": {
     "express": "^4.21.2",

@@ -94,7 +94,7 @@ Bluetooth is a **first-class transport**, not an OBEX file-push workaround: both
 - Because one RFCOMM link is a single serialized stream, all Bluetooth requests are queued on `gBtRfcommClientMtx`; TCP transports stay fully parallel.
 
 **Discovery & failover**
-- `bluetoothDiscoveryLoop()` calls `WSALookupServiceBeginW(NS_BTH, LUP_CONTAINERS | LUP_RETURN_NAME | LUP_RETURN_ADDR)` to read the stack's *remembered/paired* device cache — no 12-second inquiry scan, no user prompt — then probes each device's `bt://` endpoint with `GET /chainit/ping`.
+- `bluetoothDiscoveryLoop()` calls `WSALookupServiceBeginW(NS_BTH, LUP_CONTAINERS | LUP_RETURN_NAME | LUP_RETURN_ADDR)` to read the stack's *remembered/paired* device cache — no 12-second inquiry scan, no user prompt — then probes each device's `bt://` endpoint with `GET /chainit/ping`. Since v3.0.1 the list is **ordered by plausibility before** the six-candidate cap, and the names Windows returns are kept for the Link tab (§13.2, §13.3) — with twenty-five paired devices an *unordered* cap of six can miss the phone entirely.
 - The Bluetooth endpoint TTL is **35 s** (vs 12 s for TCP) since page/SDP latency is higher, so the link never flickers out of the scored transport list; Automatic Mode fails over to it the instant USB/Wi-Fi/Hotspot disappear, and Manual Mode can pin `bluetooth` outright.
 - Bluetooth needs **no firewall rule** and survives router AP-isolation, captive portals and corporate LAN lockdowns.
 
@@ -545,7 +545,7 @@ and files that never arrived.
 | **W9** | The battery temperature arrived as a flat `36` for a real `36.5`: `jsonExtractInt` uses `strtoll`, which stops at the decimal point, and Android reports tenths of a degree. | `probePhoneIp` | `jsonExtractDouble`, used for the one field that carries a fraction — the number a user reads to judge whether the handset is getting too hot during a long transfer. |
 | **W10** | `sendJsonStr` answered every non-200 as "Bad Request", so the new honest refusals went out as `HTTP/1.1 503 Bad Request` — a code and a phrase contradicting each other in the response whose job is to explain what went wrong. | `sendJsonStr` | `httpReasonPhrase(status)`. |
 | **A1** | Every phone$\rightarrow$PC operation paid a **dead LAN connect first**. `request()` always tried the LAN when `target.ip` was non-blank, and `resolveTarget` returns a *remembered* IP from preferences that outlives the network — so offline, each listing, download and upload burned up to `LAN_CONNECT_MS = 3500` before Bluetooth was attempted. | `PcVfsClient.request` | Transport affinity: the link that answered last is tried first, and the LAN attempt is skipped entirely when `ConnectivityManager` says there is no IP network (`ACCESS_NETWORK_STATE` was already granted). The refusal message says which link was never tried, and why. |
-| **A2** | The paired-device walk was unbounded: `BT_CONNECT_MS` per handset, so three paired devices and a sleeping PC cost 36 s before an honest answer. | `PcVfsClient.btCall` | `BT_WALK_BUDGET_MS = 16000` bounds the whole walk; the remaining budget is passed into `btCallDevice` as `connectBudgetMs`. The remembered PC still goes first, so when it is awake the ceiling never bites. |
+| **A2** | The paired-device walk was unbounded: `BT_CONNECT_MS` per handset, so three paired devices and a sleeping PC cost 36 s before an honest answer. | `PcVfsClient.btCall` | `BT_WALK_BUDGET_MS = 16000` bounds the whole walk; the remaining budget is passed into `btCallDevice` as `connectBudgetMs`. The remembered PC still goes first, so when it is awake the ceiling never bites. **Superseded in v3.0.1 (§13.2):** the 16 s ceiling stayed, but a 12 s per-device budget *inside* it reached only 2 of 25 paired devices and the give-up sentence still said 25 — candidates are now tiered by plausibility and dialled four at a time under a 6 s per-device ceiling. |
 
 #### The battery card now says where the reading came from
 
@@ -1492,3 +1492,164 @@ matching one query — and the assertion is within-kind `localeCompare(…, { se
 With that fixture, deleting the comparator is caught, and reversing folders-after-files is caught.
 
 > An assertion that cannot fail is worse than no assertion, because it looks like the behaviour is covered.
+
+---
+
+## 13. Reaching the PC When Twenty-Five Devices Are Paired (v3.0.1)
+
+v3.0.0 shipped, and a real phone reported this:
+
+> `bluetooth: gave up after 16s across 25 paired device(s): tws, did not accept the bluetooth link within 3s`
+
+That sentence is the bug. It reads as *"I tried everything and nothing worked"*, and it names a culprit —
+`tws` — so everybody goes looking at the earbuds. What actually happened is arithmetic: the phone dialled
+**two** of the twenty-five, and `tws` was simply the last of the two.
+
+### 13.1 Three defects, one symptom
+
+**A per-device ceiling that is most of the whole-walk ceiling.** `BT_CONNECT_MS` was 12 000 ms and
+`BT_WALK_BUDGET_MS` was 16 000 ms; the loop broke when less than 1 500 ms remained and gave each device
+`min(left, BT_CONNECT_MS)`. So one cold device could eat 12 s of a 16 s budget and the walk was over.
+Twenty-five paired devices were *reported* and two were *dialled*.
+
+**An unranked candidate set.** A phone paired with twenty-five devices is paired with earbuds, a watch, a
+car kit and a printer before it is paired with a PC — and not one of those can ever answer ChainIt's
+RFCOMM service. They were dialled in whatever order Android returned them, so the budget went to hardware
+that could not possibly succeed, and the PC could be at position 19 of 25.
+
+**A message that blamed the last thing it touched.** `$lastProblem` was interpolated into the give-up
+sentence. With a serial walk over a mixed paired list, the last problem is nearly always a peripheral, so
+the diagnostic pointed away from the real cause every time.
+
+The push path (`sendUriOverBluetoothToPairedPc`) had the same unranked walk with **no deadline at all**:
+fourteen strategies per device — secure record, insecure record, then channels 1…12 — against a paired
+device that is asleep blocks for as long as the radio likes. A share-to-PC with no PC paired could block
+for minutes while the share sheet showed nothing.
+
+The PC had the mirror image of the defect. `enumeratePairedBluetoothDevices()` returned every paired
+address and the discovery loop truncated to **six** candidates *before* any ordering, so on a PC paired
+with twenty-five devices it probed six arbitrary ones and could report "no handset answered" without ever
+dialling the handset. It also asked Windows for `LUP_RETURN_NAME` and threw the names away, leaving the
+Link tab to list twenty-five bare `bt://AA:BB:…` addresses — no way for a user to answer the only question
+that matters when Bluetooth will not connect: *is my phone paired with this PC at all?*
+
+### 13.2 Ordering, concurrency, and one winner
+
+Candidates are ranked into four tiers by **whether they could plausibly answer**, in
+`BluetoothRfcommTransport.deviceTier` — one implementation, shared by both dialling paths on the phone,
+because two copies of an ordering drift and the drift presents as *"Bluetooth works from one screen and
+not the other"*:
+
+| Tier | Device | Why |
+| :--- | :--- | :--- |
+| 0 | the remembered PC (`rememberedPcAddress`) | it answered before; it is the overwhelmingly likely answer |
+| 1 | major class `COMPUTER` | a PC publishes this |
+| 2 | no class reported, `NETWORK`, or anything unrecognised | unknown means *maybe*, not *no* |
+| 3 | `AUDIO_VIDEO`, `WEARABLE`, `PHONE`, `IMAGING`, `HEALTH`, `TOY` | can never serve ChainIt's RFCOMM record |
+
+Tier 0 is dialled **alone** with the full 12 s budget: racing the remembered PC against two dozen headsets
+would only cost it radio time. Tiers 1–3 are dialled by `btProbeBatch` in **waves of four**
+(`BT_PROBE_CONCURRENCY`) with 6 s per device (`BT_PROBE_CONNECT_MS`), under the same 16 s walk ceiling; a
+wave is not started when fewer than 800 ms remain. Concurrency is the point — the waits are the cost, not
+the CPU, so four blocked `connect()` calls finish in roughly the time one does — and four is the bound
+because a radio only pages so many devices at once, and twenty-five simultaneous ACL attempts slow each
+other down past the point where any succeed.
+
+**Tier 3 is dialled last, never skipped.** Class of device is whatever the far end's radio driver chose to
+publish, and a desktop with an unusual driver reports `UNCATEGORIZED`. A hard filter would turn a cosmetic
+metadata quirk into *"Bluetooth cannot find my PC"* — a worse failure than the slow walk this exists to fix.
+
+Exactly one socket may carry a request, so the winner is claimed with `AtomicReference.getAndSet` and a
+loser closes its own socket immediately. A worker still dialling when the batch has already given up is
+told so by an `abandoned` flag, and the batch drains with `getAndSet(null)` and closes whatever arrives
+late — every interleaving closes each socket exactly once, because a leaked RFCOMM channel against a
+headset is precisely the kind of thing that makes the *next* attempt fail in a way nobody can explain.
+The winner is handed to `btCallDevice(…, preopened = socket)`, which skips its own dial block rather than
+dialling a second time.
+
+Coverage, stated as numbers rather than as "better": **2 of 25 before, up to ~12 of 25 now** — two full
+waves of four plus a third wave on the remaining time — and the plausible candidates are in the first wave
+instead of at position 19.
+
+The push path is bounded the same way (`PUSH_CONNECT_MS` 6 000 per device, `PUSH_WALK_BUDGET_MS` 20 000
+per walk, `PUSH_PROBE_CONCURRENCY` 4, `connectToPc` breaking out of the fourteen-strategy chain once its
+deadline passes). It still tries connected devices **one after another** rather than uploading to the
+first that answers: a headset will happily accept RFCOMM on some channel and then fail the HTTP exchange,
+and moving on to the next candidate is worth keeping.
+
+On Windows the paired list is now ordered *before* the six-candidate truncation, and the Link tab shows
+each device's name with the address under it, headed *"In dialling order — phones and computers first,
+audio and wearables last. At most 6 per sweep."*
+
+### 13.3 A name heuristic, labelled as one
+
+The phone ranks by **class of device**; Windows has no class in this API — the Winsock container lookup
+returns an address and a name — so `btCandidateRank` ranks by **name substring**: `galaxy s`, `pixel`,
+`iphone`, `desktop`, `thinkpad` and friends as tier 0; `tws`, `buds`, `headset`, `watch`, `car`,
+`keyboard`, `printer` as tier 2. That is a heuristic and is documented as one here rather than left to be
+discovered. It is used to **order** the sweep and never to exclude from it, and the ordering is stable
+within a rank so it is reproducible run to run. A headset whose name happens to contain "phone" costs one
+probe; a handset excluded by a clever rule costs the whole link.
+
+### 13.4 What the failure says now
+
+> `no PC answered ChainIt's Bluetooth service - dialled 12 of 25 paired device(s) in 16s (hit the 16 s ceiling); 9 report as audio/wearable/phone hardware and were dialled last. First refusal: tws did not accept the Bluetooth link within 6 s`
+
+Dialled-versus-total, elapsed seconds, whether the ceiling bit, how many were implausible hardware, and
+the **first** refusal verbatim rather than the last. And when nothing paired could be a PC and no PC has
+ever been remembered, the sentence says the thing that actually helps:
+
+> `None of the 25 paired device(s) reports itself as a computer, and this phone has never reached a PC over Bluetooth - so the PC is probably not paired yet. On the PC: Settings > Bluetooth & devices > Add device, pair this phone, then keep ChainIt open there.`
+
+"No PC answered" sends a user to check ChainIt on the PC. When the PC is not paired at all, no amount of
+checking the PC will help, and the fix is one trip to Windows Bluetooth settings. Saying that is the
+difference between a diagnostic and a shrug.
+
+### 13.5 What this section does **not** prove
+
+There is **no Bluetooth radio in the build environment.** Nothing here was observed over the air, and it
+is not claimed as such. What was verified:
+
+- **Compilation** — `kotlinc` over the Android sources (exit 0) and `zig c++ -fsyntax-only` over
+  `chainit_win_main.cpp` (no diagnostics), after every edit round.
+- **Line review of the concurrency** — the winner/abandoned/drain interleavings in `btProbeBatch` were
+  enumerated by hand and each closes its socket exactly once; the wave loops were checked for progress
+  (every path advances `index`, so a fully deduplicated wave cannot spin).
+- **The arithmetic** — the ceilings and wave widths above are the constants in the source, and the 2-of-25
+  figure is what the old constants produced on the reported device.
+- **A policy harness over the source invariants** — `npm run test:policy`
+  (`scripts/check_bluetooth_dial_policy.py`) asserts **63** invariants that do not need a radio: that a
+  per-device ceiling is at most half its walk ceiling, that a walk can reach at least eight candidates
+  inside its own ceiling, that no walk ceiling exceeds 30 s (an upper bound, because "bounded" is
+  meaningless to a person waiting if the bound is ten minutes), that all four tiers are queued in
+  ascending plausibility order, that `PcVfsClient` keeps no second private copy of the ranking, that the
+  Windows enumerator returns its *ranked* list and never returns the raw one after ranking has begun, that
+  ordering precedes the six-candidate truncation **as a line-ordering fact**, that the pre-opened socket
+  path is really guarded by `if (sock == null)`, that the loser/drainer closes are present, and that the
+  failure text reports dialled-vs-total, the ceiling, the *first* refusal and the pairing hint. A pattern
+  that stops matching is a **failure**, not a skip — a check that silently passes because its anchor was
+  renamed is worse than no check.
+- **That harness fails when the fix is undone** — `npm run test:sabotage`
+  (`scripts/sabotage_bluetooth_dial_policy.py`) applies **19** sabotages, one at a time, to throwaway
+  copies of the three sources and requires a non-zero exit for each: the pre-fix 12 s-in-16 s ceiling, wave
+  width 1, skipping tier 3, dialling tier 3 *first*, the remembered PC losing its longer solo ceiling, a
+  second private class ranking, blaming the last device instead of the first, un-guarding the pre-opened
+  socket (re-dial and leak), deleting the late-winner drain, dropping dialled-vs-total, deleting the
+  pairing hint, removing the push deadline, a 600 000 ms push ceiling, a serial push, an dishonest push
+  sentence, truncating before ordering, an unranked enumerator return, discarding the names again, and
+  hiding the names in the UI. **19 of 19 are caught.** Two of them were caught only after the harness
+  itself was fixed: the first version had no upper bound on a walk ceiling (so a ten-minute ceiling passed
+  as "bounded") and no brace-span check on the enumerator (so an early `return found;` left the ranking as
+  unreachable dead code while every presence check still passed). Both holes are recorded here because a
+  harness that was never shown to fail is a harness nobody should trust.
+- **The version-resource check is live, not decorative** — `check_pe_version` still refuses a stale label
+  (it rejects `3.0.0` against the 3.0.1 binary), which matters because its *default* was the thing that
+  had gone stale.
+
+What would prove it is a phone paired with a PC running ChainIt, with Wi‑Fi off. Until that exists, the
+honest claim is: **the walk now reaches the whole candidate list in plausibility order instead of its
+first two entries, and says exactly how much of the list it reached.** The 63 invariants and 19 sabotages
+make that claim *checkable* — they do not make it *observed*, and the difference is the reason this
+subsection exists.
+
+> A diagnostic that names the last thing it touched is worse than no diagnostic, because it is believed.
