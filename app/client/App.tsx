@@ -49,7 +49,7 @@ import {
 } from './utils/format';
 
 /** Kept in sync with android/app/src/main/AndroidManifest.xml and the Windows exe. */
-export const APP_VERSION = '3.0.0';
+export const APP_VERSION = '3.0.1';
 /**
  * Windows build number, kept beside the version so no view has to hardcode it (v3.0.0).
  *
@@ -57,7 +57,7 @@ export const APP_VERSION = '3.0.0';
  * that looked like live information. One constant, bumped with the rest, is the only way the number on
  * screen can be the number that was built.
  */
-export const APP_BUILD = 13;
+export const APP_BUILD = 14;
 
 type MainTab = 'explorer' | 'connectivity' | 'sibling' | 'about';
 type ExplorerLayout = 'dual' | 'single_z';

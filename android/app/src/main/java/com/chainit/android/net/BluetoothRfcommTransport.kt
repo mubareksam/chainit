@@ -3,6 +3,7 @@ package com.chainit.android.net
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
@@ -16,6 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Pure Native Bluetooth RFCOMM Transport for ChainIt Sibling Mode.
@@ -53,6 +55,75 @@ class BluetoothRfcommTransport(
 
         private const val PREFS = "chainit_bluetooth"
         private const val KEY_LAST_PC = "lastPcAddress"
+
+        /**
+         * Ranks one paired device by whether it could plausibly be the PC (v3.0.1).
+         *
+         * 0 - the PC this phone has already spoken to. 1 - reports itself as a computer.
+         * 2 - reports no usable device class, so it might be one. 3 - reports as audio, wearable,
+         * phone, imaging, health or toy hardware.
+         *
+         * Shared by both dialling paths on purpose. The file browser and the share-to-PC push ranked
+         * candidates independently, and the push path did not rank at all - it walked every paired
+         * device in whatever order Android returned, which on a phone paired with earbuds, a watch and
+         * a car kit means spending the whole budget on hardware that can never answer an RFCOMM
+         * service. Two copies of this ordering would drift, and the drift would look like "Bluetooth
+         * works from one screen and not the other".
+         *
+         * Tier 3 is dialled last, never skipped. Class-of-device is whatever the far end's radio driver
+         * chose to publish, and a desktop with an unusual driver can report UNCATEGORIZED - so a hard
+         * filter would turn a cosmetic metadata quirk into "Bluetooth cannot find my PC", a worse
+         * failure than the slow walk this exists to fix.
+         */
+        @SuppressLint("MissingPermission")
+        fun deviceTier(device: BluetoothDevice, knownPc: String?): Int {
+            val addr = runCatching { device.address }.getOrNull()?.uppercase()
+            if (knownPc != null && addr == knownPc) return 0
+            val cls = runCatching { device.bluetoothClass }.getOrNull() ?: return 2
+            return when (cls.majorDeviceClass) {
+                BluetoothClass.Device.Major.COMPUTER -> 1
+                BluetoothClass.Device.Major.AUDIO_VIDEO -> 3
+                BluetoothClass.Device.Major.WEARABLE -> 3
+                BluetoothClass.Device.Major.PHONE -> 3
+                BluetoothClass.Device.Major.IMAGING -> 3
+                BluetoothClass.Device.Major.HEALTH -> 3
+                BluetoothClass.Device.Major.TOY -> 3
+                // NETWORK and anything unrecognised stay plausible: a PC is likelier to misreport as
+                // one of those than as a headset.
+                else -> 2
+            }
+        }
+
+        /** A short human reason for a device's class, for the failure sentence. */
+        @SuppressLint("MissingPermission")
+        fun tierReason(device: BluetoothDevice): String {
+            val cls = runCatching { device.bluetoothClass }.getOrNull() ?: return "no device class reported"
+            return when (cls.majorDeviceClass) {
+                BluetoothClass.Device.Major.COMPUTER -> "a computer"
+                BluetoothClass.Device.Major.AUDIO_VIDEO -> "audio/video hardware"
+                BluetoothClass.Device.Major.WEARABLE -> "a wearable"
+                BluetoothClass.Device.Major.PHONE -> "a phone"
+                BluetoothClass.Device.Major.IMAGING -> "imaging hardware"
+                BluetoothClass.Device.Major.HEALTH -> "health hardware"
+                BluetoothClass.Device.Major.TOY -> "a toy or controller"
+                else -> "device class ${cls.majorDeviceClass}"
+            }
+        }
+
+        /**
+         * Sorts a bonded set into dialling order: remembered PC, computers, unknowns, then the rest.
+         * Stable within a tier, so the order is reproducible from one run to the next.
+         */
+        @SuppressLint("MissingPermission")
+        fun orderedCandidates(bonded: Collection<BluetoothDevice>, knownPc: String?): List<BluetoothDevice> {
+            val out = ArrayList<BluetoothDevice>()
+            for (tier in 0..3) {
+                for (device in bonded) {
+                    if (deviceTier(device, knownPc) == tier) out.add(device)
+                }
+            }
+            return out
+        }
 
         /** True when the phone may *dial* another device (BLUETOOTH_CONNECT). */
         fun hasBluetoothPermission(context: Context): Boolean {
@@ -153,9 +224,39 @@ class BluetoothRfcommTransport(
             return strategies
         }
 
+        /**
+         * Per-device and whole-walk ceilings, and wave width, for a share-to-PC push (v3.0.1).
+         *
+         * The numbers have to be read together. A per-device ceiling that is a large fraction of the
+         * whole-walk ceiling silently caps coverage: 12 s of a 16 s walk reaches two devices out of
+         * twenty-five, and the phone then reports "gave up across 25 paired devices" having dialled
+         * two. Bounding each dial to a fraction of the walk and dialling several at once is what lets
+         * the ceiling cover the candidate set rather than its first few entries.
+         */
+        private const val PUSH_CONNECT_MS = 6000
+        private const val PUSH_WALK_BUDGET_MS = 20000
+        private const val PUSH_PROBE_CONCURRENCY = 4
+
+        /**
+         * Dials one device through the strategy chain, under a deadline (v3.0.1).
+         *
+         * It had no deadline at all: `connect()` against a paired device that is asleep or out of range
+         * blocks for as long as the radio likes, and with fourteen strategies per device across a
+         * 25-device paired list the push path could block for minutes while the UI showed nothing. A
+         * deadline turns that into an answer.
+         */
         @SuppressLint("MissingPermission")
-        private fun connectToPc(device: BluetoothDevice, attempts: MutableList<String>): BluetoothSocket? {
+        private fun connectToPc(
+            device: BluetoothDevice,
+            attempts: MutableList<String>,
+            budgetMs: Int = PUSH_CONNECT_MS
+        ): BluetoothSocket? {
+            val dialStarted = System.currentTimeMillis()
             for (entry in rfcommStrategies(device)) {
+                if (System.currentTimeMillis() - dialStarted > budgetMs) {
+                    attempts.add("ran out of time after ${budgetMs / 1000} s")
+                    return null
+                }
                 val sock = entry.second()
                 if (sock == null) {
                     attempts.add("${entry.first}: socket could not be created")
@@ -241,89 +342,187 @@ class BluetoothRfcommTransport(
             } catch (_: Exception) {
             }
 
-            // Try the device that answered last before walking the whole paired list.
+            /* v3.0.1: dial in the order a PC could actually answer in.
+             *
+             * This walk used to take `bonded` in whatever order Android returned it and call
+             * `connectToPc` on each with no deadline, so on a phone paired with 25 devices the push
+             * spent its time on earbuds, a watch and a car kit - none of which can answer an RFCOMM
+             * service - and could block for minutes doing it. Candidates are now ranked by device
+             * class (remembered PC, computers, unknown, then audio/wearable/phone hardware) and each
+             * dial is bounded, with the whole walk bounded too.
+             */
             val last = rememberedPcAddress(context)
-            val ordered = ArrayList<BluetoothDevice>()
-            for (device in bonded) {
-                if (last != null && runCatching { device.address }.getOrNull()?.uppercase() == last) ordered.add(0, device)
-                else ordered.add(device)
-            }
+            val ordered = orderedCandidates(bonded, last)
 
             val attempts = ArrayList<String>()
-            for (device in ordered) {
-                val devLabel = try { device.name ?: device.address } catch (_: Exception) { "Windows PC" }
-                val sock = connectToPc(device, attempts)
-                if (sock == null) continue
-                try {
-                    val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
-                    val hdr = buildString {
-                        append("POST /api/vfs/pc/upload?dir=%2FDesktop&filename=$encodedName HTTP/1.1\r\n")
-                        append("Host: bluetooth-pc\r\n")
-                        append("X-ChainIt-Transport: bluetooth-rfcomm\r\n")
-                        append("Content-Type: application/octet-stream\r\n")
-                        append("Content-Length: $byteLength\r\n")
-                        append("Connection: close\r\n")
-                        append("\r\n")
-                    }
-                    val out = sock.outputStream
-                    out.write(hdr.toByteArray(Charsets.UTF_8))
-                    if (bufferedBytes != null) {
-                        out.write(bufferedBytes)
-                    } else {
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            val buf = ByteArray(64 * 1024)
-                            var rem = byteLength
-                            while (rem > 0) {
-                                val r = input.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
-                                if (r <= 0) break
-                                out.write(buf, 0, r)
-                                rem -= r
-                            }
-                        }
-                    }
-                    out.flush()
+            val walkStarted = System.currentTimeMillis()
+            val dialled = AtomicInteger(0)
+            val triedAddresses = HashSet<String>()
+            val waveLock = Object()
 
-                    // Wait for the PC's HTTP status line. Reading once and searching for the
-                    // substring "200" is not a check: a body containing "200" anywhere, or a
-                    // status line split across two reads, both produced a wrong verdict.
-                    val respBuf = ByteArray(1024)
-                    var got = 0
-                    val deadline = System.currentTimeMillis() + 20_000L
-                    while (got < respBuf.size && System.currentTimeMillis() < deadline) {
-                        val n = sock.inputStream.read(respBuf, got, respBuf.size - got)
-                        if (n <= 0) break
-                        got += n
-                        val head = String(respBuf, 0, got, Charsets.UTF_8)
-                        if (head.contains("\r\n\r\n") || head.contains("\n\n")) break
-                    }
-                    val respText = String(respBuf, 0, got, Charsets.UTF_8)
-                    val statusLine = respText.substringBefore("\r\n").substringBefore("\n")
-                    if (statusLine.contains(" 200 ") || statusLine.contains(" 201 ")) {
-                        rememberPcAddress(context, device.address)
-                        return Pair(true, "Sent $fileName over Bluetooth to $devLabel (C:\\Desktop)")
-                    }
-                    attempts.add("$devLabel answered \"$statusLine\"")
-                    if (statusLine.contains(" 401 ") || statusLine.contains(" 403 ")) {
-                        return Pair(
-                            false,
-                            "$devLabel rejected the push ($statusLine). The sibling key on the PC does not match the phone - open the Link tab on both and check it."
+            /* Concurrent waves, not a serial walk (v3.0.1).
+             *
+             * The push path had the same defect as the browser path, in a worse form: it walked the
+             * paired list one device at a time with no deadline on any single dial, so a phone paired
+             * with 25 devices could block for minutes on earbuds and a car kit while the share sheet
+             * showed nothing. Now each dial is bounded, four run at once, and the whole walk has a
+             * ceiling - so the ceiling covers the candidate list instead of its first two entries.
+             *
+             * Devices that accept a connection are still tried one after another, in order: a headset
+             * will happily accept RFCOMM on some channel and then fail the HTTP exchange, and the old
+             * behaviour of moving on to the next candidate is worth keeping.
+             */
+            var pushed: Pair<Boolean, String>? = null
+            var index = 0
+            while (index < ordered.size && pushed == null) {
+                val left = PUSH_WALK_BUDGET_MS - (System.currentTimeMillis() - walkStarted).toInt()
+                if (left < 800) {
+                    synchronized(attempts) {
+                        attempts.add(
+                            "reached the ${PUSH_WALK_BUDGET_MS / 1000} s ceiling after " +
+                                "${dialled.get()} device(s)"
                         )
                     }
-                } catch (e: Exception) {
-                    attempts.add("$devLabel: ${e.message ?: e.javaClass.simpleName}")
-                } finally {
-                    try {
-                        sock.close()
-                    } catch (_: Exception) {
+                    break
+                }
+                val budget = if (left < PUSH_CONNECT_MS) left else PUSH_CONNECT_MS
+
+                val wave = ArrayList<Pair<BluetoothDevice, BluetoothSocket>>()
+                val workers = ArrayList<Thread>()
+                while (index < ordered.size && workers.size < PUSH_PROBE_CONCURRENCY) {
+                    val device = ordered[index]
+                    index += 1
+                    val address = try { device.address } catch (_: Exception) { "" }
+                    if (address.isNotEmpty() && !triedAddresses.add(address)) continue
+                    val worker = Thread {
+                        dialled.incrementAndGet()
+                        val local = ArrayList<String>()
+                        val sock = connectToPc(device, local, budget)
+                        synchronized(attempts) { attempts.addAll(local) }
+                        if (sock != null) synchronized(waveLock) { wave.add(Pair(device, sock)) }
                     }
+                    worker.isDaemon = true
+                    worker.name = "ChainItBtPushProbe"
+                    workers.add(worker)
+                }
+                if (workers.isEmpty()) continue
+                for (worker in workers) worker.start()
+                for (worker in workers) {
+                    val remaining = PUSH_WALK_BUDGET_MS - (System.currentTimeMillis() - walkStarted).toInt()
+                    if (remaining <= 0) break
+                    runCatching { worker.join(remaining.toLong()) }
+                }
+
+                val connected = synchronized(waveLock) { ArrayList(wave) }
+                for (candidate in connected) {
+                    val device = candidate.first
+                    val sock = candidate.second
+                    val devLabel = try { device.name ?: device.address } catch (_: Exception) { "Windows PC" }
+                    try {
+                        val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+                        val hdr = buildString {
+                            append("POST /api/vfs/pc/upload?dir=%2FDesktop&filename=$encodedName HTTP/1.1\r\n")
+                            append("Host: bluetooth-pc\r\n")
+                            append("X-ChainIt-Transport: bluetooth-rfcomm\r\n")
+                            append("Content-Type: application/octet-stream\r\n")
+                            append("Content-Length: $byteLength\r\n")
+                            append("Connection: close\r\n")
+                            append("\r\n")
+                        }
+                        val out = sock.outputStream
+                        out.write(hdr.toByteArray(Charsets.UTF_8))
+                        if (bufferedBytes != null) {
+                            out.write(bufferedBytes)
+                        } else {
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                val buf = ByteArray(64 * 1024)
+                                var rem = byteLength
+                                while (rem > 0) {
+                                    val r = input.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
+                                    if (r <= 0) break
+                                    out.write(buf, 0, r)
+                                    rem -= r
+                                }
+                            }
+                        }
+                        out.flush()
+
+                        // Wait for the PC's HTTP status line. Reading once and searching for the
+                        // substring "200" is not a check: a body containing "200" anywhere, or a
+                        // status line split across two reads, both produced a wrong verdict.
+                        val respBuf = ByteArray(1024)
+                        var got = 0
+                        val deadline = System.currentTimeMillis() + 20_000L
+                        while (got < respBuf.size && System.currentTimeMillis() < deadline) {
+                            val n = sock.inputStream.read(respBuf, got, respBuf.size - got)
+                            if (n <= 0) break
+                            got += n
+                            val head = String(respBuf, 0, got, Charsets.UTF_8)
+                            if (head.contains("\r\n\r\n") || head.contains("\n\n")) break
+                        }
+                        val respText = String(respBuf, 0, got, Charsets.UTF_8)
+                        val statusLine = respText.substringBefore("\r\n").substringBefore("\n")
+                        if (statusLine.contains(" 200 ") || statusLine.contains(" 201 ")) {
+                            rememberPcAddress(context, device.address)
+                            pushed = Pair(true, "Sent $fileName over Bluetooth to $devLabel (C:\\Desktop)")
+                            break
+                        }
+                        synchronized(attempts) { attempts.add("$devLabel answered \"$statusLine\"") }
+                        if (statusLine.contains(" 401 ") || statusLine.contains(" 403 ")) {
+                            pushed = Pair(
+                                false,
+                                "$devLabel rejected the push ($statusLine). The sibling key on the PC does not match the phone - open the Link tab on both and check it."
+                            )
+                            break
+                        }
+                    } catch (e: Exception) {
+                        synchronized(attempts) { attempts.add("$devLabel: ${e.message ?: e.javaClass.simpleName}") }
+                    } finally {
+                        try {
+                            sock.close()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (pushed != null) break
+                }
+
+                // Anything that connected but was not reached before a verdict: close it. A leaked
+                // RFCOMM channel against a headset is exactly the kind of thing that makes the next
+                // attempt fail in a way nobody can explain.
+                for (candidate in synchronized(waveLock) { ArrayList(wave) }) {
+                    runCatching { candidate.second.close() }
                 }
             }
 
+            val done = pushed
+            if (done != null) return done
+
             val why = if (attempts.isEmpty()) "no paired device was reachable" else attempts.last()
+            // Say how much of the paired list was actually dialled. "No PC answered" over a list of 25
+            // reads as 25 attempts, and if only three were dialled the user is left checking their PC
+            // when the real answer is that the other 22 are headsets.
+            val implausible = ordered.count { deviceTier(it, last) == 3 }
+            val skippedNote = if (implausible > 0) {
+                " $implausible of them report as audio, wearable or phone hardware and were dialled last."
+            } else {
+                ""
+            }
+            // When nothing paired could be a PC, the fix is in Windows' Bluetooth settings and not in
+            // ChainIt - and no amount of checking the Link tab will reveal that unless it is said.
+            val plausible = ordered.count { deviceTier(it, last) <= 1 }
+            val pairingHint = if (plausible == 0 && last == null) {
+                " None of them reports itself as a computer and no PC has ever answered, so the PC is " +
+                    "probably not paired with this phone yet: on the PC, Settings > Bluetooth & devices > " +
+                    "Add device, pair this phone, then keep ChainIt open there."
+            } else {
+                ""
+            }
             return Pair(
                 false,
-                "No paired Windows PC running ChainIt-Windows.exe answered over Bluetooth. Last attempt - $why. " +
-                    "On the PC, check the Link tab says the Bluetooth receiver is published."
+                "No paired Windows PC running ChainIt-Windows.exe answered over Bluetooth - dialled " +
+                    "${dialled.get()} of ${ordered.size} paired device(s).$skippedNote Last attempt: $why." +
+                    "$pairingHint Otherwise, on the PC, check the Link tab says the Bluetooth receiver " +
+                    "is published."
             )
         }
     }
