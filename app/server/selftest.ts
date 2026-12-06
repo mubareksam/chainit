@@ -981,6 +981,86 @@ async function run() {
     '✓ Ranged pull verified (206 pieces with matching digests, 416 past the end, suffix and multi-range honoured exactly, one history row per file)'
   );
 
+  // 12. An upload that did not finish arriving is refused, not stored
+  //
+  // The phone pushes files to this PC with a fixed Content-Length and a body deadline. When the link
+  // drops mid-body the request ends early - and the handler used to write whatever did arrive, answer
+  // 200, and record the file in Recent as though it had moved. A truncated file that reports itself
+  // as uploaded is worse than a failed upload, because nothing ever retries it.
+  {
+    const net = await import('node:net');
+    const DECLARED = 4000;
+    const SENT = 1200;
+    const port = Number(process.env.PORT || 4173);
+    const reply = await new Promise<string>((resolve) => {
+      let acc = '';
+      const sock = net.connect(port, '127.0.0.1', () => {
+        sock.write(
+          'POST /api/vfs/pc/upload?dir=%2FDocuments&filename=truncated-probe.bin HTTP/1.1\r\n' +
+            `Host: 127.0.0.1:${port}\r\n` +
+            'Content-Type: application/octet-stream\r\n' +
+            `Content-Length: ${DECLARED}\r\n` +
+            'Connection: close\r\n\r\n'
+        );
+        sock.write(Buffer.alloc(SENT, 0x41));
+        // Half-close: this sender has nothing more to say, but it can still read the verdict.
+        sock.end();
+      });
+      sock.setEncoding('utf8');
+      sock.on('data', (d: string) => {
+        acc += d;
+      });
+      sock.on('close', () => resolve(acc));
+      sock.on('error', () => resolve(acc));
+    });
+
+    assert.match(
+      reply,
+      /^HTTP\/1\.1 400/,
+      `a body shorter than its own Content-Length is refused, not accepted (got: ${reply.slice(0, 40)})`
+    );
+    assert.ok(
+      !/^HTTP\/1\.1 200/m.test(reply),
+      'and it is never answered 200 - that is what told the phone the upload had succeeded'
+    );
+    // Asserted against the body only. Matching the whole reply would have passed on the response's
+    // own "Content-Length:" header while the body said nothing at all - a test that cannot fail is
+    // worse than no test, because it looks like the behaviour is covered.
+    const bodyText = reply.slice(reply.indexOf('\r\n\r\n') + 4);
+    assert.ok(
+      bodyText.length > 2,
+      "the refusal carries an explanation. Node's parser rejects an incomplete body before any route " +
+        'runs, so without a clientError handler the sender gets "400 Bad Request" with an empty body: ' +
+        'the one response whose job is to say what went wrong, saying nothing.'
+    );
+    assert.ok(
+      bodyText.includes('nothing was written'),
+      'and states the consequence, so a phone that reads it knows there is nothing to clean up'
+    );
+    assert.match(
+      bodyText,
+      /Parse Error|HPE_/,
+      "and passes the parser's own code through rather than paraphrasing a cause nobody observed"
+    );
+
+    const listing = await (
+      await fetch(`${BASE}/api/vfs/pc/list?path=${encodeURIComponent('/Documents')}`)
+    ).json();
+    assert.ok(
+      !(listing.items || []).some((i: { name?: string }) => i.name === 'truncated-probe.bin'),
+      'and no truncated file was left on the PC wearing the name of the upload'
+    );
+
+    const hist = await (await fetch(`${BASE}/api/history?limit=50`)).json();
+    assert.ok(
+      !(hist.items || []).some((t: { label?: string }) => t.label === 'truncated-probe.bin'),
+      'and Recent does not claim a file moved when only part of one arrived'
+    );
+  }
+  console.log(
+    '✓ Truncated upload refused (400 that explains itself, nothing written, nothing recorded as a share)'
+  );
+
   // Clean up test copy & restore clean default preview state
   await fetch(`${BASE}/api/vfs/phone/delete`, {
     method: 'POST',

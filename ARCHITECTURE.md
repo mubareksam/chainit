@@ -1153,6 +1153,24 @@ can be trusted). The client also polls while a transfer is in flight or while it
 band frozen at "42% · 3 MB/s" after the socket dropped is a claim about the present that nothing is
 measuring.
 
+### 11.6b A request that did not finish arriving is refused, not stored
+
+The fourth direction had the same hole. The PC read a request body with
+`while (body.size() < contentLen) { r = recv(...); if (r <= 0) break; }` and **nothing ever compared
+the two**: a phone push whose link dropped mid-body was written to disk short, recorded in Recent as
+though it had moved, and answered **200** — so the phone reported an upload that was missing its tail,
+and nothing ever retried it. The body is now checked against its own declared length before any
+handler runs, and refused with 400 naming both counts.
+
+The preview engine needs two guards for the same property, because Node's parser rejects an incomplete
+body before any route runs: a `clientError` handler answers it with a sentence rather than Node's bare
+`400 Bad Request` and empty body — the one response whose whole job is to say what went wrong, saying
+nothing — and passes the parser's own code through instead of paraphrasing a cause nobody observed. The
+in-handler length check is kept as a second line of defence and is documented as one: it does not
+normally run under HTTP/1.1, so §12 of the self-test asserts the `clientError` path and not it. A check
+that cannot be reached cannot be tested, and claiming coverage for it would be the same mistake as the
+truncated upload.
+
 ### 11.7 Cancel
 
 `POST /api/transfer/cancel` sets a flag the chunk loop checks before each piece; the engine stops after
@@ -1198,7 +1216,7 @@ version. A constant that has to be remembered cannot be trusted; this one is der
 
 ### 11.11 Contract tests
 
-`app/server/selftest.ts` §10 pins the pipeline: the snapshot reports 2 MiB / 4 workers over IP and
+`app/server/selftest.ts` grew three sections and is now eleven, all passing. §10 pins the pipeline: the snapshot reports 2 MiB / 4 workers over IP and
 256 KiB / 1 over RFCOMM; a 1.5 MiB probe with the link dropping after 600 KB completes as six chunks
 with `resumes >= 1` and `bytesConfirmed == totalBytes == 1.5 MiB`, and its one history row's
 `effectiveSpeedMBps` is reproducible from its own bytes and duration; a drop that cannot be recovered
@@ -1213,7 +1231,17 @@ no `Content-Range`; `Content-Length` present even on the whole-file reply; and o
 finished pull, carrying the byte count and wall time the phone measured, while the pieces themselves
 record nothing.
 
-Both sections were verified against deliberately broken builds — a chunk policy that ignored the
+§12 pins the refusal of a request that did not finish arriving: a raw socket declares
+`Content-Length: 4000`, sends 1200 bytes and half-closes, and the answer must be 400 with a body that
+explains itself, no file left on disk wearing the upload's name, and no row in Recent. It is asserted
+against the **body only** — matching the whole reply passed on the response's own `Content-Length:`
+header while the body said nothing, and a test that cannot fail is worse than no test because it looks
+like the behaviour is covered.
+
+Every section was verified against a deliberately broken build — a chunk policy that ignored the
 transport, a cancel that was ignored, a resume that restarted, a suffix range served from the front, a
-416 answered as an empty 206, and a per-piece history row — and each break was caught by the assertion
-that names it.
+416 answered as an empty 206, a per-piece history row, and a 400 sent with no explanation — and each
+break was caught by the assertion that names it. One negative run was itself wrong and is recorded as
+such: disabling the in-handler body-length check changed nothing, because Node's parser rejects an
+incomplete body first. That is why §11.6b documents the check as a second line of defence and §12
+asserts the `clientError` path instead.

@@ -4997,6 +4997,22 @@ static void handleHttpClient(SOCKET client) {
         body.append(buf, static_cast<size_t>(r));
     }
 
+    // A body shorter than its own Content-Length never arrived: the link dropped, or the sender's
+    // deadline tripped mid-stream. Every handler below trusts `body` as it stands, so continuing would
+    // write a truncated file, record it in the Recent tab as though it had moved, and answer 200 -
+    // which is how the phone came to report an upload that was missing its tail. Nothing is parsed,
+    // written or recorded for a request that did not finish arriving.
+    if (contentLen > 0 && body.size() < contentLen) {
+        const std::string msg =
+            "{\"error\":\"the request body stopped after " + std::to_string(body.size()) + " of " +
+            std::to_string(contentLen) +
+            " bytes, so nothing was written. The link dropped mid-transfer - sending it again resumes "
+            "from what this PC already confirmed.\"}";
+        sendJsonStr(client, 400, msg);
+        closesocket(client);
+        return;
+    }
+
     std::string urlPath = fullUrl;
     std::string queryStr;
     size_t qPos = fullUrl.find('?');

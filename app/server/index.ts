@@ -795,14 +795,47 @@ app.post('/api/vfs/:target/upload', async (req, res) => {
 
     const writeStream = fs.createWriteStream(destFull);
     let bytes = 0;
-    await new Promise<void>((resolve, reject) => {
-      req.on('data', (chunk: Buffer) => {
-        bytes += chunk.length;
+    const declared = Number(req.headers['content-length'] || 0);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        req.on('data', (chunk: Buffer) => {
+          bytes += chunk.length;
+        });
+        // A sender that disappears mid-body must not resolve as a success. The write stream finishes
+        // happily with whatever arrived, so without these the truncated file would be recorded as a
+        // share and answered 200.
+        req.on('aborted', () =>
+          reject(new Error(`the upload stopped after ${bytes} of ${declared} bytes - the sender went away`))
+        );
+        req.on('error', (err) => reject(err));
+        req.pipe(writeStream);
+        writeStream.on('finish', () => resolve());
+        writeStream.on('error', reject);
       });
-      req.pipe(writeStream);
-      writeStream.on('finish', () => resolve());
-      writeStream.on('error', reject);
-    });
+    } catch (err) {
+      if (fs.existsSync(destFull)) fs.unlinkSync(destFull);
+      throw err;
+    }
+
+    if (declared > 0 && bytes < declared) {
+      // Mirrors the native engine: a body shorter than its own Content-Length never arrived, so the
+      // file on disk is missing its tail and is removed rather than kept - recording it would put a
+      // truncated file in the Recent tab as though it had moved.
+      //
+      // Second line of defence, and labelled as one: for HTTP/1.1 Node's parser rejects an incomplete
+      // body itself and the `clientError` handler below answers it, so this branch does not normally
+      // run. It is here because "normally" is a property of one parser version, not of the protocol,
+      // and because the native engine has no parser to defer to and must make the check itself. It is
+      // deliberately not what §12 of the self-test asserts - a check that cannot be reached cannot be
+      // tested, and claiming coverage for it would be the same mistake as the truncated upload.
+      if (fs.existsSync(destFull)) fs.unlinkSync(destFull);
+      res.status(400).json({
+        error: `the upload stopped after ${bytes} of ${declared} bytes, so nothing was kept. The link dropped mid-transfer - sending it again resumes from what the far end already confirmed.`,
+        receivedBytes: bytes,
+        declaredBytes: declared,
+      });
+      return;
+    }
 
     const { promotedHotspot } = engine.recomputeState(target === 'phone' ? bytes : 0);
     const transportUsed = engine.activeTransportId || 'wifi_lan';
@@ -889,6 +922,42 @@ const server = http.createServer((req, res) => {
     return;
   }
   app(req, res);
+});
+
+/**
+ * A request that stopped arriving gets a sentence, not a bare status code.
+ *
+ * Node's parser rejects an incomplete body before any route runs, so the handler that would have
+ * explained it never gets the chance and the sender sees `400 Bad Request` with an empty body. That is
+ * the same defect as an honest 503 going out as "503 Bad Request": the one response whose whole job is
+ * to say what went wrong says nothing at all. The sender here is usually the phone mid-push, and "the
+ * link dropped, nothing was kept" is the difference between a retry and a mystery.
+ */
+server.on('clientError', (err, socket) => {
+  const code = (err as NodeJS.ErrnoException).code || '';
+  const message = err instanceof Error ? err.message : String(err);
+  // Node reports a body that never finished arriving as a parse error, because at the byte level that
+  // is what it is: the declared length did not show up. The parser's own code is passed through rather
+  // than paraphrased, so this sentence never claims a cause it did not observe - and the consequence it
+  // does know (nothing was written, nothing was recorded) is stated plainly.
+  const body = JSON.stringify({
+    error:
+      `This PC could not read the request to completion (${code || message}), so nothing was written ` +
+      'and nothing was recorded. When a sender declares a Content-Length and the link drops before ' +
+      'those bytes arrive, this is the answer - pushing the file again resumes from what the far end ' +
+      'already confirmed.',
+    parseCode: code,
+    parseMessage: message,
+  });
+  const reply =
+    'HTTP/1.1 400 Bad Request\r\n' +
+    'Content-Type: application/json; charset=utf-8\r\n' +
+    `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+    'Access-Control-Allow-Origin: *\r\n' +
+    'Connection: close\r\n\r\n' +
+    body;
+  if (socket.writable) socket.end(reply);
+  else socket.destroy();
 });
 
 const wss = new WebSocketServer({ server, path: '/ws' });
