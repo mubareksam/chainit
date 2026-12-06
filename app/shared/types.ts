@@ -68,6 +68,19 @@ export interface EnvironmentSimulation {
   /** False when the last report is older than three minutes - the number is then history, not live. */
   phoneTelemetryLive?: boolean;
   /**
+   * True only once a percentage has actually arrived from a phone (v1.9.0). The Windows engine used
+   * to default `phoneBatteryPct` to a literal 88, so a handset that answered *without* the field was
+   * drawn as a healthy 88 % gauge with a healthy colour. A client must gate the number on this flag
+   * rather than on the value, because 0 % is a real reading and "absent" is not a number at all.
+   */
+  phoneBatteryKnown?: boolean;
+  /**
+   * Which link carried the last telemetry reading - `wifi_lan`, `bluetooth`, `local_hotspot`, ...
+   * (v1.9.0). Over Bluetooth this is the whole point of the card: it is the difference between "the
+   * offline link carries real telemetry" and "this is a Wi-Fi report from four minutes ago".
+   */
+  phoneTelemetryTransport?: string;
+  /**
    * Bluetooth radio simulation (v1.8.0). The preview has no radio, so these three knobs describe
    * the handset the dial policy should behave as though is paired. They exist so the *policy* can
    * be exercised and asserted - a listener that is open but published no SDP record is the failure
@@ -79,6 +92,62 @@ export interface EnvironmentSimulation {
   btSdpVisible?: boolean;
   /** The RFCOMM channel the simulated listener sits on. Default 7. */
   btRfcommChannel?: number;
+  /**
+   * Transfer-engine knobs (v2.0.0). The preview has no radio and no slow link, so the chunked,
+   * resumable pipeline is driven by these instead: they let a test put a real drop in the middle of
+   * a real transfer and assert what the engine does about it.
+   *
+   * `transferChunkDelayMs` is how long one chunk takes - 0 in tests (the loop stays synchronous and
+   * fast), a few milliseconds in the preview so the progress band is something you can watch.
+   * `btDropAfterBytes` drops the link once, after that many confirmed bytes, and the engine must
+   * resume from what the far end kept. `btFailAtBytes` drops it and never recovers, which is the
+   * case that must produce an honest failure rather than a completed transfer.
+   */
+  transferChunkDelayMs?: number;
+  btDropAfterBytes?: number;
+  btFailAtBytes?: number;
+}
+
+/**
+ * The live transfer, as the engine sees it (v2.0.0).
+ *
+ * Mirrors the native `TransferProgress` struct field for field, because the two runtimes have to
+ * agree on what a transfer is: the byte count is what the far end *confirmed*, the rate is that
+ * count over this transfer's own clock, and `totalBytes` is 0 when the size is genuinely unknown
+ * rather than a guess that would make the percentage look plausible.
+ */
+export interface TransferProgress {
+  active: boolean;
+  label: string;
+  direction: 'pc_to_phone' | 'phone_to_pc' | 'internal_phone' | 'internal_pc' | '';
+  stage:
+    | 'idle'
+    | 'hashing'
+    | 'sending'
+    | 'receiving'
+    | 'resuming'
+    | 'verifying'
+    | 'completed'
+    | 'partial'
+    | 'failed'
+    | 'cancelled';
+  transport: string;
+  endpoint: string;
+  bytesConfirmed: number;
+  totalBytes: number;
+  elapsedMs: number;
+  rateMBps: number;
+  chunks: number;
+  chunkBytes: number;
+  /** Chunks that had to be asked for again - what the link actually cost. */
+  retries: number;
+  /** Times the engine re-anchored to what the far end already held. */
+  resumes: number;
+  cancelRequested: boolean;
+  note: string;
+  /** Null, not 0, when the total is unknown: an absent percentage is not a zero percentage. */
+  percent: number | null;
+  etaMs: number | null;
 }
 
 /**
@@ -142,7 +211,12 @@ export interface TransferRecord {
   bytes: number;
   durationMs: number;
   effectiveSpeedMBps: number;
-  status: 'completed' | 'awaiting_approval';
+  /**
+   * `partial` and `failed` joined in v2.0.0. A row is only ever written for bytes that landed, so
+   * `failed` never appears in history at all - it exists in the type because a client may be handed
+   * a record-shaped verdict for a transfer that did not finish.
+   */
+  status: 'completed' | 'partial' | 'failed' | 'awaiting_approval';
   timestampMs: number;
   /**
    * Recent-shared-files provenance (v1.7.0): who moved the bytes, and where they are on the PC.
@@ -235,6 +309,8 @@ export interface SystemSnapshot {
   security?: SecurityPosture;
   /** Non-empty when the sibling link is up but not actually serving files - shown verbatim. */
   linkProblem?: string;
+  /** The transfer in flight, or the last one's final numbers (v2.0.0). */
+  transferProgress?: TransferProgress;
 }
 
 export interface SecurityPosture {

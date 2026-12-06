@@ -20,6 +20,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -173,6 +174,16 @@ class PhoneHttpAndWebDavServer(
      * mis-parsed out of leftover upload bytes.
      */
     private val sessionKeepAlive = ThreadLocal<Boolean>()
+
+    /**
+     * Set when a response could not deliver the body its own headers promised.
+     *
+     * The status line and Content-Length are already on the wire by then, so the lie cannot be taken
+     * back - but it can be contained. Framing on this connection is now wrong, so it is closed
+     * instead of being reused: a short body left on a keep-alive stream desynchronises every response
+     * that follows it, which is how one shrinking file turns into "Bluetooth is broken".
+     */
+    private val sessionDesynced = ThreadLocal<Boolean>()
 
     private fun connectionHeader(): String =
         if (sessionKeepAlive.get() == true) "Connection: keep-alive\r\n" else "Connection: close\r\n"
@@ -378,11 +389,14 @@ class PhoneHttpAndWebDavServer(
                 served += 1
                 servedRequests += 1
                 session.lastActivityMs = System.currentTimeMillis()
-                if (!keepAlive) break
+                val desynced = sessionDesynced.get() == true
+                sessionDesynced.remove()
+                if (!keepAlive || desynced) break
                 if (served >= 100_000) break
             }
         } finally {
             sessionKeepAlive.remove()
+            sessionDesynced.remove()
             sessions.remove(session)
             openSessions = sessions.size
         }
@@ -446,7 +460,14 @@ class PhoneHttpAndWebDavServer(
                     return
                 }
                 lastActivitySummary = "Streamed ${file.name}"
-                streamFileResponse(output, method, file, headers["range"], download)
+                streamFileResponse(
+                    output,
+                    method,
+                    file,
+                    headers["range"],
+                    download,
+                    wantFileSha = headers["x-chainit-want-file-sha"] == "1"
+                )
             }
 
             pathPart == "/chainit/text" && method == "GET" -> {
@@ -481,6 +502,12 @@ class PhoneHttpAndWebDavServer(
                 val safeName = FileOps.sanitizeName(File(rawName).name)
                 val dirFile = vfs.resolveSafe(dir)
                 dirFile.mkdirs()
+                // A sender that announces itself as chunked gets the resumable protocol; anything
+                // else keeps the single-shot path, so an older PC still works against this phone.
+                if (headers["x-chainit-chunk"] == "1") {
+                    handleChunkedUpload(input, output, uri, headers, contentLength, dirFile, safeName)
+                    return
+                }
                 val dest = File(dirFile, safeName)
                 copyFixedBytes(input, dest, contentLength)
                 if (!verifyInbound(dest, headers["x-chainit-file-sha256"])) {
@@ -607,7 +634,15 @@ $responses
                     return
                 }
                 lastActivitySummary = "WebDAV Read ${targetFile.name}"
-                streamFileResponse(output, method, targetFile, headers["range"], false, extraHeaders)
+                streamFileResponse(
+                    output,
+                    method,
+                    targetFile,
+                    headers["range"],
+                    false,
+                    extraHeaders,
+                    wantFileSha = headers["x-chainit-want-file-sha"] == "1"
+                )
             }
 
             "PUT" -> {
@@ -775,23 +810,65 @@ $responses
         file: File,
         rangeHeader: String?,
         download: Boolean,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        wantFileSha: Boolean = false
     ) {
         val size = file.length()
         val mime = vfs.guessMime(file.name)
         var start = 0L
-        var end = (size - 1).coerceAtLeast(0L)
+        var end = if (size > 0L) size - 1L else 0L
         var partial = false
 
-        if (rangeHeader != null && rangeHeader.startsWith("bytes=") && size > 0) {
-            val spec = rangeHeader.removePrefix("bytes=").split('-')
-            start = spec.getOrNull(0)?.toLongOrNull() ?: 0L
-            end = spec.getOrNull(1)?.takeIf { it.isNotEmpty() }?.toLongOrNull()?.coerceAtMost(size - 1) ?: (size - 1)
-            partial = true
+        // RFC 7233, one range only. A request this server cannot honour *exactly* is refused rather
+        // than half-served: a 206 whose body starts somewhere other than where its Content-Range says
+        // is silent corruption, and the peer only finds out by failing a hash and burning its retries.
+        // A multi-range request ("bytes=0-1,4-5") is therefore served whole as a 200, never as a 206
+        // that quietly drops the ranges after the first comma.
+        val rawRange = rangeHeader?.trim().orEmpty()
+        if (rawRange.startsWith("bytes=") && size > 0L && !rawRange.contains(',')) {
+            val spec = rawRange.removePrefix("bytes=").trim()
+            val dash = spec.indexOf('-')
+            if (dash >= 0) {
+                val headTxt = spec.substring(0, dash).trim()
+                val tailTxt = spec.substring(dash + 1).trim()
+                val headVal = headTxt.toLongOrNull()
+                val tailVal = tailTxt.toLongOrNull()
+                if (headTxt.isEmpty() && tailVal != null && tailVal > 0L) {
+                    // "bytes=-N" is the suffix form: the LAST N bytes, not the first N.
+                    start = (size - tailVal).coerceAtLeast(0L)
+                    end = size - 1L
+                    partial = true
+                } else if (headVal != null && headVal >= 0L) {
+                    if (headVal > size - 1L) {
+                        // 416, not a 206 with an empty body. This is what a stale resume looks like -
+                        // the PC's sidecar remembers an offset past the end of a file that shrank here.
+                        // Answering "here are zero bytes of your range" lets the peer believe a chunk
+                        // landed, and it assembles a short file that only the final hash would catch.
+                        val msg = "The requested range starts at $headVal but ${file.name} is $size bytes."
+                        sendSimpleResponse(
+                            output,
+                            416,
+                            "Range Not Satisfiable",
+                            "text/plain; charset=utf-8",
+                            msg.toByteArray(Charsets.UTF_8),
+                            mapOf("Content-Range" to "bytes */$size", "Accept-Ranges" to "bytes")
+                        )
+                        return
+                    }
+                    start = headVal
+                    end = if (tailVal != null && tailVal >= headVal) tailVal.coerceAtMost(size - 1L) else size - 1L
+                    partial = true
+                }
+            }
         }
 
-        val length = if (size == 0L) 0L else (end - start + 1).coerceAtLeast(0L)
-        val fileSha = runCatching { sha256FileWhole(file) }.getOrNull()
+        val length = if (size == 0L) 0L else (end - start + 1L).coerceAtLeast(0L)
+        // Hashing the whole file on every request made a chunked download quadratic: a 2 GB file at
+        // 2 MiB chunks hashed 2 TB, so the "faster" pipeline was far slower than the single-shot one
+        // it replaced. Every byte served still carries its own SHA-256 below; the whole-file hash is
+        // computed for a complete response, or on demand for the one probe that gates the assembly.
+        val fileSha =
+            if (!partial || wantFileSha) runCatching { sha256FileWhole(file) }.getOrNull() else null
         val chunkSha = if (length > 0L) runCatching { sha256FileRange(file, start, length) }.getOrNull() else null
         val sb = StringBuilder()
         sb.append(if (partial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
@@ -814,17 +891,29 @@ $responses
         output.write(sb.toString().toByteArray(Charsets.UTF_8))
 
         if (method != "HEAD" && length > 0) {
-            FileInputStream(file).use { fis ->
-                if (start > 0) fis.skip(start)
+            // RandomAccessFile.seek, not InputStream.skip. skip() is *permitted* to move fewer bytes
+            // than asked and merely returns how many it moved - so trusting one call can start the
+            // body at the wrong offset while Content-Range promises another, and every chunk then
+            // fails the peer's hash for no reason it can diagnose.
+            var delivered = 0L
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(start)
                 val buf = ByteArray(64 * 1024)
                 var remaining = length
                 while (remaining > 0) {
                     val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                    val r = fis.read(buf, 0, toRead)
+                    val r = raf.read(buf, 0, toRead)
                     if (r <= 0) break
                     output.write(buf, 0, r)
                     remaining -= r
+                    delivered += r
                 }
+            }
+            if (delivered < length) {
+                // The file shrank or became unreadable mid-read. Content-Length already promised more,
+                // so this connection's framing is wrong from here on: end it rather than serve the
+                // next request from a stream the peer is still counting bytes in.
+                sessionDesynced.set(true)
             }
         }
         output.flush()
@@ -879,6 +968,151 @@ $responses
             off += r
         }
         return if (off == count) out else out.copyOf(off)
+    }
+
+    /**
+     * Chunked, resumable inbound upload - ChainIt transfer protocol v2.
+     *
+     * Why this exists: the single-shot path above reads the whole file off the wire in one request.
+     * Over Wi-Fi that merely wastes RAM, but over Bluetooth RFCOMM - a serialized stream that runs
+     * at a fraction of the LAN's rate, on a radio that is allowed to drop the link when the handset
+     * dozes - a large file cannot finish inside any timeout, and when it fails at 90% there is
+     * nothing to resume from. This path stores the file in chunks, tells the sender exactly how many
+     * bytes the phone holds after each one, and finalizes only when the whole-file SHA-256 matches.
+     *
+     * The rules, which the PC side mirrors:
+     *   - `X-ChainIt-Chunk: 1`          marks the request as one chunk of a multi-chunk upload.
+     *   - `X-ChainIt-Offset: n`         where this chunk belongs in the whole file.
+     *   - `X-ChainIt-Total: n`          the whole-file size, so a short finalize is refused.
+     *   - `X-ChainIt-Chunk-Sha256: h`   digest of this chunk, checked before it is written.
+     *   - `X-ChainIt-Complete: 1`       finalize after this chunk: whole-file digest, then rename.
+     *   - `?resume=1` with no body      "how many bytes do you already have?" - answered with
+     *                                   `haveBytes`, which is what makes a dropped transfer continue
+     *                                   where it stopped instead of starting over.
+     *
+     * The phone is the only authority on how many bytes it holds. A chunk whose offset is not
+     * exactly `haveBytes` is refused with a 409 carrying `haveBytes`, because accepting it would
+     * leave a hole or overwrite bytes that were already verified. The part file is dot-prefixed,
+     * which both listings here filter out, so an interrupted transfer never shows up as a file.
+     */
+    private fun handleChunkedUpload(
+        input: InputStream,
+        output: OutputStream,
+        uri: Uri,
+        headers: Map<String, String>,
+        contentLength: Long,
+        dirFile: File,
+        safeName: String
+    ) {
+        val part = File(dirFile, ".chainit-part-$safeName")
+        val dest = File(dirFile, safeName)
+        val have = if (part.exists()) part.length() else 0L
+
+        fun stored(bodySize: Int): JSONObject =
+            JSONObject().put("ok", true).put("haveBytes", part.length()).put("chunkBytes", bodySize)
+
+        fun refuse(status: Int, why: String, from: Long) {
+            sendJson(output, status, JSONObject().put("error", why).put("haveBytes", from))
+        }
+
+        if (uri.getQueryParameter("resume") == "1") {
+            if (contentLength > 0L) readExactBytes(input, contentLength.toInt())
+            sendJson(output, 200, JSONObject()
+                .put("ok", true)
+                .put("haveBytes", have)
+                .put("alreadyComplete", dest.exists() && have == 0L))
+            return
+        }
+
+        val offset = headers["x-chainit-offset"]?.toLongOrNull() ?: -1L
+        val total = headers["x-chainit-total"]?.toLongOrNull() ?: -1L
+        if (offset < 0L) {
+            if (contentLength > 0L) readExactBytes(input, contentLength.toInt())
+            refuse(400, "a chunked upload needs X-ChainIt-Offset", have)
+            return
+        }
+        if (total > 0L && offset >= total) {
+            if (contentLength > 0L) readExactBytes(input, contentLength.toInt())
+            refuse(400, "offset $offset is at or past the end of a $total byte file", have)
+            return
+        }
+        if (offset != have) {
+            if (contentLength > 0L) readExactBytes(input, contentLength.toInt())
+            refuse(409, "this chunk starts at $offset but the phone already holds $have byte(s)", have)
+            return
+        }
+        if (contentLength > Int.MAX_VALUE.toLong()) {
+            refuse(413, "one chunk cannot be larger than 2 GiB", have)
+            return
+        }
+
+        val body = readExactBytes(input, contentLength.toInt())
+        if (body.size.toLong() != contentLength) {
+            // A truncated chunk is not a partial success: nothing was written, so the sender's
+            // resume point is unchanged and it can send this same chunk again.
+            refuse(400, "the chunk arrived truncated: ${body.size} of $contentLength byte(s)", have)
+            return
+        }
+
+        val chunkSha = headers["x-chainit-chunk-sha256"]
+        if (!chunkSha.isNullOrBlank() && !sha256Hex(body).equals(chunkSha.trim(), ignoreCase = true)) {
+            refuse(409, "this chunk's SHA-256 did not match, so it was not written", have)
+            return
+        }
+
+        try {
+            RandomAccessFile(part, "rw").use { raf ->
+                raf.seek(offset)
+                raf.write(body)
+            }
+        } catch (t: Throwable) {
+            refuse(507, "the phone could not store this chunk: ${t.javaClass.simpleName}", have)
+            return
+        }
+
+        val landed = part.length()
+        if (landed != offset + body.size) {
+            // Nearly always storage. Roll back to the last confirmed byte so the sender retries
+            // from there instead of from zero, and say the real cause rather than "failed".
+            try {
+                RandomAccessFile(part, "rw").use { raf -> raf.setLength(offset) }
+            } catch (ignored: Throwable) {
+            }
+            refuse(507, "the phone stored $landed of ${offset + body.size} byte(s) - is it out of space?", offset)
+            return
+        }
+
+        if (headers["x-chainit-complete"] != "1") {
+            sendJson(output, 200, stored(body.size))
+            return
+        }
+
+        // --- finalize: the whole file is here, and only now is it allowed to exist ---
+        if (total > 0L && landed != total) {
+            refuse(409, "finalize asked after $landed of $total byte(s)", landed)
+            return
+        }
+        val expected = headers["x-chainit-file-sha256"]
+        if (!verifyInbound(part, expected)) {
+            runCatching { part.delete() }
+            refuse(409, "SHA-256 mismatch on upload - file discarded.", 0L)
+            return
+        }
+        if (dest.exists()) runCatching { dest.delete() }
+        val moved = runCatching { part.renameTo(dest) }.getOrDefault(false)
+        if (!moved || !dest.exists()) {
+            // The bytes are good but the folder refused the rename (a locked name, a read-only
+            // volume). Keep the part file: the sender can finalize again without re-sending it.
+            refuse(500, "the phone could not put the finished file in place", landed)
+            return
+        }
+        MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
+        lastActivitySummary = "Received ${dest.name} (${dest.length()} B, resumable chunks)"
+        sendJson(output, 200, JSONObject()
+            .put("item", vfs.toEntry(dest).toJson())
+            .put("bytes", dest.length())
+            .put("verified", !expected.isNullOrBlank())
+            .put("chunked", true))
     }
 
     private fun copyFixedBytes(input: InputStream, dest: File, count: Long) {

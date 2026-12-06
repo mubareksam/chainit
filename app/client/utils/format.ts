@@ -1,4 +1,9 @@
-import { DriveTarget, EnvironmentSimulation, PcVolume } from '../../shared/types';
+import {
+  DriveTarget,
+  EnvironmentSimulation,
+  PcVolume,
+  TransferProgress,
+} from '../../shared/types';
 
 export function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
@@ -43,6 +48,8 @@ export function chargeLabel(env: EnvironmentSimulation): string {
 
 /** Emerald when healthy or on charge, amber below 40%, red below 15% - the same rule the engine uses. */
 export function batteryTint(env: EnvironmentSimulation): string {
+  // An unmeasured battery gets no colour: a tint is a claim about the charge.
+  if (!batteryKnown(env)) return 'opacity-60';
   const pct = env.phoneBatteryPct ?? 0;
   if (env.phoneCharging || pct >= 40) return 'text-emerald-400';
   if (pct >= 15) return 'text-amber-400';
@@ -50,21 +57,67 @@ export function batteryTint(env: EnvironmentSimulation): string {
 }
 
 /**
+ * Whether a percentage has actually been reported (v1.9.0).
+ *
+ * The engine used to default the phone's battery to a literal 88, so a handset that answered without
+ * the field was drawn as a healthy 88 % gauge. `phoneBatteryPct === 0` is a real reading — a dead
+ * battery — and must not be confused with "nobody measured one", which is what this distinguishes.
+ */
+export function batteryKnown(env: EnvironmentSimulation): boolean {
+  // An engine that predates the flag is treated as reporting one: it only ever set a percentage when
+  // a phone answered, and refusing to draw it would hide a real reading.
+  return env.phoneBatteryKnown !== false && (env.phoneSeenMs ?? 0) > 0;
+}
+
+/**
+ * Which link carried the last reading, as a phrase.
+ *
+ * Over Bluetooth this is the point of the whole card: it is the difference between "the offline link
+ * carries real telemetry" and "this is a Wi-Fi report from four minutes ago".
+ */
+export function telemetryCarrierLabel(env: EnvironmentSimulation): string {
+  switch (env.phoneTelemetryTransport) {
+    case 'bluetooth':
+      return 'over Bluetooth RFCOMM';
+    case 'wifi_lan':
+      return 'over Wi-Fi / LAN';
+    case 'local_hotspot':
+      return 'over the hotspot';
+    case 'usb_rndis':
+      return 'over USB tethering';
+    case 'online_p2p':
+      return 'over the online relay';
+    default:
+      return '';
+  }
+}
+
+/** The percentage, or an honest placeholder when no phone has reported one. */
+export function batteryLabel(env: EnvironmentSimulation): string {
+  return batteryKnown(env) ? `${env.phoneBatteryPct ?? 0}%` : '—';
+}
+
+/**
  * The full sentence behind the percentage.
  * Nothing is invented: when no phone has reported (phoneSeenMs is 0 or missing) the tooltip says so,
- * and when the report is older than three minutes it says how old instead of implying "now".
+ * when a phone answered but named no battery it says that instead, and when the report is older than
+ * three minutes it says how old rather than implying "now".
  */
 export function batteryTooltip(env: EnvironmentSimulation): string {
   const seen = env.phoneSeenMs ?? 0;
   if (!seen) return 'No phone has reported its battery yet — open ChainIt on the phone.';
+  if (!batteryKnown(env)) {
+    return 'The phone answered, but its ChainIt build reports no battery detail — update the APK.';
+  }
   const ageMin = Math.max(0, Math.round((Date.now() - seen) / 60000));
   const age = ageMin < 1 ? 'just now' : ageMin < 60 ? `${ageMin} min ago` : `${Math.round(ageMin / 60)} h ago`;
   const temp = typeof env.phoneTemperatureC === 'number' && env.phoneTemperatureC > 0
     ? ` · ${env.phoneTemperatureC.toFixed(1)}°C`
     : '';
+  const carrier = telemetryCarrierLabel(env);
   return `Phone battery ${env.phoneBatteryPct}% · ${chargeLabel(env)}${temp} · reported ${age}${
     env.phoneTelemetryLive === false ? ' (stale)' : ''
-  }`;
+  }${carrier ? ` · ${carrier}` : ''}`;
 }
 
 /**
@@ -132,4 +185,84 @@ export function isImageMime(mime: string, ext: string): boolean {
     mime.startsWith('image/') ||
     ['.svg', '.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext.toLowerCase())
   );
+}
+
+// ---------------------------------------------------------------------------
+// Live transfer wording (v2.0.0)
+//
+// Every one of these reads a number the engine measured. Where a number does not
+// exist - a folder whose children have not all been walked, a rate before the
+// first chunk lands - the label is empty or says so, because a percentage with an
+// invented denominator is a lie with a decimal point on it.
+// ---------------------------------------------------------------------------
+
+/** What the engine is doing right now, as a phrase rather than a state name. */
+export function progressStageLabel(tp: TransferProgress): string {
+  switch (tp.stage) {
+    case 'hashing':
+      return 'hashing the file';
+    case 'sending':
+      return 'sending';
+    case 'receiving':
+      return 'receiving';
+    case 'resuming':
+      return 'resuming';
+    case 'verifying':
+      return 'verifying what landed';
+    case 'completed':
+      return 'completed';
+    case 'partial':
+      return 'partially completed';
+    case 'failed':
+      return 'failed';
+    case 'cancelled':
+      return 'cancelled';
+    default:
+      return '';
+  }
+}
+
+/** "12.4 MB of 96.0 MB", or "12.4 MB moved" when the total is genuinely unknown. */
+export function progressBytesLabel(tp: TransferProgress): string {
+  if (tp.totalBytes > 0) return `${formatBytes(tp.bytesConfirmed)} of ${formatBytes(tp.totalBytes)}`;
+  return `${formatBytes(tp.bytesConfirmed)} moved`;
+}
+
+/** Empty until a chunk has landed: a rate before the first confirmation is a guess. */
+export function progressRateLabel(tp: TransferProgress): string {
+  if (!(tp.rateMBps > 0.005)) return '';
+  return `${tp.rateMBps.toFixed(2)} MB/s measured`;
+}
+
+export function progressEtaLabel(tp: TransferProgress): string {
+  if (tp.etaMs == null || tp.etaMs <= 0) return '';
+  const sec = Math.round(tp.etaMs / 1000);
+  if (sec < 90) return `${sec} s left`;
+  if (sec < 5400) return `${Math.round(sec / 60)} min left`;
+  return `${(sec / 3600).toFixed(1)} h left`;
+}
+
+/** What the link cost: chunks asked for again, and times the engine re-anchored to the far end. */
+export function progressCostLabel(tp: TransferProgress): string {
+  const parts: string[] = [];
+  if (tp.retries > 0) parts.push(`${tp.retries} chunk(s) retried`);
+  if (tp.resumes > 0) parts.push(`resumed ${tp.resumes}\u00D7`);
+  return parts.join(' \u00B7 ');
+}
+
+/** The chunk pipeline actually in use - the transport decides it, not the file. */
+export function progressPipelineLabel(tp: TransferProgress): string {
+  if (tp.chunkBytes <= 0) return '';
+  return `${formatBytes(tp.chunkBytes)} chunks over ${tp.transport || 'the active link'}`;
+}
+
+/**
+ * Whether the band should be on screen at all.
+ *
+ * A finished transfer keeps its ledger in the snapshot (that is how a test client asks what
+ * happened), so the band shows only while `active` is true - otherwise the last transfer's numbers
+ * would sit above the status bar forever looking like work in progress.
+ */
+export function progressVisible(tp: TransferProgress | undefined): boolean {
+  return Boolean(tp && tp.active);
 }

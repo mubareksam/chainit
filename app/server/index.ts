@@ -15,9 +15,11 @@ import {
   isEditableTextFile,
   listDirectory,
   listVolumes,
+  parseRangeHeader,
   renameVfsItem,
   resolveSafePath,
   servedLetters,
+  sha256FileSync,
   toVfsItem,
 } from './vfsService.js';
 import { handleWebDavRequest } from './webdavHandler.js';
@@ -119,7 +121,7 @@ const normalizeBtLink = (raw: string): string | null => {
   return channel ? `bt://${mac}:${channel}` : `bt://${mac}`;
 };
 
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.9.0';
 
 app.get('/api/app/version', (_req, res) => {
   res.json({ version: APP_VERSION, runtime: 'node-preview', channel: 'stable' });
@@ -221,6 +223,8 @@ app.post('/api/transport/connect-ip', (req, res) => {
   engine.environment.sharedWifiAvailable = true;
   engine.manualPhoneEndpoint = phoneIp.trim();
   engine.recomputeState();
+  // The LAN link reached the phone, so its telemetry is live and this is the link that carried it.
+  engine.markPhoneTelemetry('wifi_lan');
   engine.addLog(
     'TRANSPORT',
     `Linked to Android Phone IP ${phoneIp.trim()}:49180`,
@@ -344,10 +348,10 @@ app.post('/api/sibling/update', (req, res) => {
   res.json(engine.getSnapshot());
 });
 
-app.post('/api/approvals/:id/resolve', (req, res) => {
+app.post('/api/approvals/:id/resolve', async (req, res) => {
   try {
     const accept = Boolean(req.body?.accept);
-    const result = engine.resolveApproval(req.params.id, accept);
+    const result = await engine.resolveApproval(req.params.id, accept);
     res.json({ ...result, snapshot: engine.getSnapshot() });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Approval error' });
@@ -467,32 +471,104 @@ app.get('/api/vfs/:target/raw', (req, res) => {
       res.status(404).send('File not found');
       return;
     }
-    res.setHeader('Content-Type', getMimeType(resolved.fullPath));
     const explicitSave = req.query.download === '1';
+    const baseName = path.basename(resolved.fullPath);
+    const startedMs = Date.now();
+    const sizeBytes = fs.statSync(resolved.fullPath).size;
+
+    // Mirrors the native engine's sendLocalFileRanged: the phone pulls a large file as many ranged
+    // pieces, each with its own deadline, retry and digest, so a Bluetooth link that drops at 70%
+    // costs 30% and not the file. Without this the preview could not exercise that protocol at all.
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const range = parseRangeHeader(rangeHeader, sizeBytes);
+
+    res.setHeader('Content-Type', getMimeType(resolved.fullPath));
+    res.setHeader('Accept-Ranges', 'bytes');
     if (explicitSave) {
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${encodeURIComponent(path.basename(resolved.fullPath))}"`
+        `attachment; filename="${encodeURIComponent(baseName)}"`
       );
     }
-    const startedMs = Date.now();
-    const sizeBytes = fs.statSync(resolved.fullPath).size;
+
+    if (range.unsatisfiable) {
+      res.setHeader('Content-Range', `bytes */${sizeBytes}`);
+      res
+        .status(416)
+        .send(`the requested range starts past the end of ${baseName}, which is ${sizeBytes} bytes`);
+      return;
+    }
+
+    const length = sizeBytes > 0 ? range.end - range.start + 1 : 0;
+    if (range.partial) {
+      res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${sizeBytes}`);
+    }
+    if (req.headers['x-chainit-want-file-sha'] === '1') {
+      const whole = sha256FileSync(resolved.fullPath);
+      if (whole) res.setHeader('X-ChainIt-File-Sha256', whole);
+    }
+    // Content-Length is set on purpose, even for the streamed path. Node would otherwise fall back to
+    // chunked encoding, and a client that cannot see a promised length cannot tell a complete body
+    // from a truncated one - which is exactly the check that keeps a dropped link from being reported
+    // as a saved file.
+    res.setHeader('Content-Length', String(length));
+
+    // The phone reports its own assembly with `complete` (bytes it confirmed) and `ms` (wall time it
+    // took). Those are the numbers recorded, because a per-piece record would put one row per 2 MiB
+    // into the Recent list - a 4 GB video as 2048 entries, each claiming to be the file.
+    const completeParam = Number(req.query.complete || 0);
+    const msParam = Number(req.query.ms || 0);
+    const phoneFinished = completeParam > 0 && msParam > 0;
     res.on('finish', () => {
       // Only an explicit save counts as a share. The phone also fetches /raw to preview images, and
       // recording every look would bury the files somebody actually took.
       if (!explicitSave || target !== 'pc') return;
+      if (range.partial && !phoneFinished) return;
+      const bytes = phoneFinished ? completeParam : length;
+      const elapsedMs = phoneFinished ? msParam : Math.max(1, Date.now() - startedMs);
+      if (bytes <= 0) return;
       engine.recordSharedFile({
         op: 'download',
         direction: 'pc_to_phone',
-        label: path.basename(resolved.fullPath),
-        bytes: sizeBytes,
-        startedMs,
+        label: baseName,
+        bytes,
+        startedMs: Date.now() - elapsedMs,
         source: 'phone-download',
         virtualPath: resolved.virtualPath,
         localPath: resolved.fullPath,
       });
     });
-    fs.createReadStream(resolved.fullPath).pipe(res);
+
+    // A piece small enough to hold is hashed before it goes out, so the peer can verify exactly the
+    // bytes it asked for; every chunk in the v2 protocol is 256 KiB or 2 MiB. A whole large file is
+    // streamed and never buffered.
+    const kServeBufferBytes = 8 * 1024 * 1024;
+    if (length <= kServeBufferBytes) {
+      const buf = Buffer.alloc(length);
+      let got = 0;
+      if (length > 0) {
+        const fd = fs.openSync(resolved.fullPath, 'r');
+        try {
+          got = fs.readSync(fd, buf, 0, length, range.start);
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+      if (got < length) {
+        // The file changed between measuring and reading it. Say so rather than send a body shorter
+        // than the Content-Length just promised.
+        res.removeHeader('Content-Length');
+        res.status(500).send(`${baseName} changed while it was being read (${got} of ${length} bytes)`);
+        return;
+      }
+      if (length > 0) {
+        res.setHeader('X-ChainIt-Chunk-Sha256', crypto.createHash('sha256').update(buf).digest('hex'));
+      }
+      res.status(range.partial ? 206 : 200).end(buf);
+      return;
+    }
+    res.status(range.partial ? 206 : 200);
+    fs.createReadStream(resolved.fullPath, { start: range.start, end: range.end }).pipe(res);
   } catch (err) {
     res.status(400).send(err instanceof Error ? err.message : 'Failed to read file');
   }
@@ -554,7 +630,7 @@ app.put('/api/vfs/:target/text', (req, res) => {
   }
 });
 
-app.post('/api/vfs/transfer', (req, res) => {
+app.post('/api/vfs/transfer', async (req, res) => {
   try {
     const { op, fromTarget, fromPaths, toTarget, toDir } = req.body as {
       op: 'copy' | 'move';
@@ -567,17 +643,64 @@ app.post('/api/vfs/transfer', (req, res) => {
       res.status(400).json({ error: 'No source items specified.' });
       return;
     }
-    const outcome = engine.performVfsTransfer({
+    const outcome = await engine.performVfsTransfer({
       op: op === 'move' ? 'move' : 'copy',
       fromTarget: parseDriveTarget(fromTarget),
       fromPaths,
       toTarget: parseDriveTarget(toTarget),
       toDir: toDir || '/',
     });
-    res.json({ ...outcome, snapshot: engine.getSnapshot() });
+    // A transfer that moved nothing is a failure, and it is a failure at the HTTP layer too. A 200
+    // with `status:"failed"` in the body is how a client that only checks the status code tells the
+    // user the copy worked. 502 says the far end did not take it - and the body still carries the
+    // verdict, the confirmed byte count and the reason, so the non-200 hides nothing.
+    const failed = outcome.status === 'failed';
+    const problems = outcome.problems || [];
+    res.status(failed ? 502 : 200).json({
+      ...outcome,
+      ...(failed && problems.length > 0 ? { error: problems[0] } : {}),
+      snapshot: engine.getSnapshot(),
+    });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Transfer failed' });
   }
+});
+
+/**
+ * Stops the transfer in flight.
+ *
+ * Cancelling is not the same as failing, and it is not the same as succeeding: the engine stops after
+ * the chunk already in flight, keeps what the far end confirmed, and reports `failed` with a sentence
+ * that says a person stopped it. Keeping the confirmed bytes is what makes the next attempt a resume
+ * rather than a restart, so a cancel over Bluetooth costs the chunk in flight and not the file.
+ *
+ * 409 when nothing is in flight, because "cancelled" would be a claim about work that was not
+ * happening.
+ */
+app.post('/api/transfer/cancel', (req, res) => {
+  const cancelled = engine.requestTransferCancel();
+  const snapshot = engine.getSnapshot();
+  if (!cancelled) {
+    res.status(409).json({
+      ok: false,
+      cancelled: false,
+      error: 'No transfer is in flight to cancel.',
+      transferProgress: snapshot.transferProgress,
+      snapshot,
+    });
+    return;
+  }
+  engine.addLog(
+    'VFS',
+    'Cancel requested',
+    'Stopping after the chunk in flight. What the far end already confirmed is kept, so the next attempt resumes instead of restarting.'
+  );
+  res.json({
+    ok: true,
+    cancelled: true,
+    transferProgress: snapshot.transferProgress,
+    snapshot,
+  });
 });
 
 app.post('/api/vfs/:target/mkdir', (req, res) => {
@@ -672,14 +795,47 @@ app.post('/api/vfs/:target/upload', async (req, res) => {
 
     const writeStream = fs.createWriteStream(destFull);
     let bytes = 0;
-    await new Promise<void>((resolve, reject) => {
-      req.on('data', (chunk: Buffer) => {
-        bytes += chunk.length;
+    const declared = Number(req.headers['content-length'] || 0);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        req.on('data', (chunk: Buffer) => {
+          bytes += chunk.length;
+        });
+        // A sender that disappears mid-body must not resolve as a success. The write stream finishes
+        // happily with whatever arrived, so without these the truncated file would be recorded as a
+        // share and answered 200.
+        req.on('aborted', () =>
+          reject(new Error(`the upload stopped after ${bytes} of ${declared} bytes - the sender went away`))
+        );
+        req.on('error', (err) => reject(err));
+        req.pipe(writeStream);
+        writeStream.on('finish', () => resolve());
+        writeStream.on('error', reject);
       });
-      req.pipe(writeStream);
-      writeStream.on('finish', () => resolve());
-      writeStream.on('error', reject);
-    });
+    } catch (err) {
+      if (fs.existsSync(destFull)) fs.unlinkSync(destFull);
+      throw err;
+    }
+
+    if (declared > 0 && bytes < declared) {
+      // Mirrors the native engine: a body shorter than its own Content-Length never arrived, so the
+      // file on disk is missing its tail and is removed rather than kept - recording it would put a
+      // truncated file in the Recent tab as though it had moved.
+      //
+      // Second line of defence, and labelled as one: for HTTP/1.1 Node's parser rejects an incomplete
+      // body itself and the `clientError` handler below answers it, so this branch does not normally
+      // run. It is here because "normally" is a property of one parser version, not of the protocol,
+      // and because the native engine has no parser to defer to and must make the check itself. It is
+      // deliberately not what §12 of the self-test asserts - a check that cannot be reached cannot be
+      // tested, and claiming coverage for it would be the same mistake as the truncated upload.
+      if (fs.existsSync(destFull)) fs.unlinkSync(destFull);
+      res.status(400).json({
+        error: `the upload stopped after ${bytes} of ${declared} bytes, so nothing was kept. The link dropped mid-transfer - sending it again resumes from what the far end already confirmed.`,
+        receivedBytes: bytes,
+        declaredBytes: declared,
+      });
+      return;
+    }
 
     const { promotedHotspot } = engine.recomputeState(target === 'phone' ? bytes : 0);
     const transportUsed = engine.activeTransportId || 'wifi_lan';
@@ -766,6 +922,42 @@ const server = http.createServer((req, res) => {
     return;
   }
   app(req, res);
+});
+
+/**
+ * A request that stopped arriving gets a sentence, not a bare status code.
+ *
+ * Node's parser rejects an incomplete body before any route runs, so the handler that would have
+ * explained it never gets the chance and the sender sees `400 Bad Request` with an empty body. That is
+ * the same defect as an honest 503 going out as "503 Bad Request": the one response whose whole job is
+ * to say what went wrong says nothing at all. The sender here is usually the phone mid-push, and "the
+ * link dropped, nothing was kept" is the difference between a retry and a mystery.
+ */
+server.on('clientError', (err, socket) => {
+  const code = (err as NodeJS.ErrnoException).code || '';
+  const message = err instanceof Error ? err.message : String(err);
+  // Node reports a body that never finished arriving as a parse error, because at the byte level that
+  // is what it is: the declared length did not show up. The parser's own code is passed through rather
+  // than paraphrased, so this sentence never claims a cause it did not observe - and the consequence it
+  // does know (nothing was written, nothing was recorded) is stated plainly.
+  const body = JSON.stringify({
+    error:
+      `This PC could not read the request to completion (${code || message}), so nothing was written ` +
+      'and nothing was recorded. When a sender declares a Content-Length and the link drops before ' +
+      'those bytes arrive, this is the answer - pushing the file again resumes from what the far end ' +
+      'already confirmed.',
+    parseCode: code,
+    parseMessage: message,
+  });
+  const reply =
+    'HTTP/1.1 400 Bad Request\r\n' +
+    'Content-Type: application/json; charset=utf-8\r\n' +
+    `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+    'Access-Control-Allow-Origin: *\r\n' +
+    'Connection: close\r\n\r\n' +
+    body;
+  if (socket.writable) socket.end(reply);
+  else socket.destroy();
 });
 
 const wss = new WebSocketServer({ server, path: '/ws' });

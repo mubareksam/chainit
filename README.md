@@ -10,15 +10,167 @@ All three artifacts are compiled, signed and committed — pick the portable exe
 
 | Platform | File | Size | Details |
 | :--- | :--- | :--- | :--- |
-| **Windows 10 / 11 (64-bit)** | [`releases/ChainIt-Windows.exe`](./releases/ChainIt-Windows.exe) | ~1.55 MB | **v1.8.0** — Portable `.exe`, still **fully native** (a Win32 window this process draws itself — no Edge, no WebView, ChainIt’s own taskbar icon). New in 1.8.0: **Bluetooth actually connects, and says why when it does not** — the RFCOMM channel is remembered per handset so a warm dial skips the SDP lookup entirely, a phone whose service record is not visible is rescued by a *verified* channel sweep, every candidate is probed in parallel with per-device backoff instead of six serial 12-second dials, and a failed dial names its cause (`the phone published no SDP record for ChainIt`, `the phone refused the connection, so its ChainIt listener is not open`) in the Link tab and the log instead of leaving you guessing. From 1.7.0: the **phone’s battery** is drawn natively (gauge + charge/plug/temperature on the **Link** tab and in the status bar), a **Recent** tab lists every file that actually moved with who moved it and where it landed (kept in `%APPDATA%\ChainIt\transfer-history.json`, so it survives a restart), and the PC side is **no longer only `C:`** — press **Up** from the profile folder (or **Drives**) for Explorer’s *This PC* level, and any volume is addressable as `/D:`, `/E:`, including card readers, USB sticks and mapped shares. Dual-pane PC + `Z:\` browser, sortable columns, shell file-type icons, right-click menu, type-ahead filter, cut/copy/paste between devices, Link + Recent + About tabs. Built by **Qmer**. |
-| **Windows installer** | [`releases/ChainIt-Setup-1.8.0.exe`](./releases/ChainIt-Setup-1.8.0.exe) | ~1.85 MB | **v1.8.0** — Setup program with **no third-party packaging tool**: the stub carries the very same `ChainIt-Windows.exe` as an appended payload plus a SHA-256 trailer it verifies before touching disk, and it closes a running ChainIt before overwriting the exe (Windows locks a running image). Per-user install into `%LOCALAPPDATA%\Programs\ChainIt` (no UAC prompt), Desktop + Start Menu shortcuts, Apps & features entry with a working uninstaller that also removes the new settings/history files, `/S` silent. Built by **Qmer**. |
-| **Android 8.0 – 15.0+** | [`releases/ChainIt-Android.apk`](./releases/ChainIt-Android.apk) | ~944 KB | **v1.8.0 (`versionCode 9`)** — Bluetooth stopped being the transport that silently failed: the app now asks for **`BLUETOOTH_ADVERTISE`** at first run (without it the RFCOMM listener opens, looks healthy, and publishes no SDP record for the PC to find), names the missing permission verbatim instead of “could not open an RFCOMM channel”, dials the PC through **secure → insecure → explicit-channel** fallbacks, remembers which PC answered so the next push is one connect instead of a walk over every paired device, learns the PC's Bluetooth address from the `X-ChainIt-Pc-Bt` header on any reply, reports its own address and channel in the ping and the UDP beacon, and serves RFCOMM sessions through 64 KiB buffers instead of 8 KiB. From 1.7.0: the native PC browser gained **Drives** and **Recent shared**: *Drives* lists every volume the PC reports with its real free/total space (so `D:`, `E:`, a card reader or a mapped share are one tap away, not just the profile folder), and *Recent shared* reads the PC’s own persisted history — including files the phone pushed **while its screen was off** — and can save one to the phone again or ask the PC to open its folder in Explorer. The phone now also reports **charging state, plug and battery temperature**, and shows its own charge in a **BATTERY** tile. Still zero browsers/WebViews: V2+V3 signed Kotlin APK on the same certificate as every previous build, so it upgrades `com.chainit.android` in place; HTTP/1.1 keep-alive over Wi-Fi **or** Bluetooth RFCOMM; `connectedDevice` foreground service with a 9-minute Doze heartbeat, self-renewing wake lock and recents-swipe restart. Built by **Qmer**. |
+| **Windows 10 / 11 (64-bit)** | [`releases/ChainIt-Windows.exe`](./releases/ChainIt-Windows.exe) | ~1.66 MB | **v2.0.0** — Portable `.exe`, still **fully native** (a Win32 window this process draws itself — no Edge, no WebView, ChainIt’s own taskbar icon). New in 2.0.0: **a transfer that is interrupted now continues instead of starting again.** Uploads are cut into pieces the phone confirms one at a time, so a link that drops at 70% resumes at 70% rather than at zero; downloads resume from a hidden `.chainit-part` file plus a sidecar map that is only trusted when the size, the digest and the chunk size all still match; every piece is checked against the SHA-256 the far end published for *that piece*, and the assembled file against the whole-file digest, before it is allowed to replace anything. A **live progress band** on every tab shows the bytes the far end actually confirmed, the rate measured over this transfer’s own clock, the time left, and the retry and resume counts — with a **Cancel** that stops after the piece in flight and *keeps* what already landed, so cancelling costs a chunk and not the file. When the total is genuinely not known yet (a folder still being walked) the band says so and draws no percentage, because a plausible number built on a guessed denominator is worse than none. A file that did not move is reported as not moved — HTTP 502, the real reason, and **no entry in Recent**, since that tab is a record of files that moved — instead of as a completed transfer at a measured speed. `/api/vfs/pc/raw` now serves real byte ranges and streams from disk instead of buffering the whole file into RAM, which is what lets the phone pull a 4 GB video at all, and a range it cannot honour exactly is refused with 416 rather than answered with a body that starts somewhere else. The 5 GHz hotspot boost is now decided from the size *actually measured*, before the bytes move, and never moves you off a Bluetooth link you pinned yourself — it used to promote a 1 KB text file as “a large transfer (512 KB)” and to promote on the strength of a transfer that had just failed. New in 1.9.0: **Bluetooth is equivalent, not merely connected** — the phone’s battery, plug and temperature now reach the PC over the offline link and name it as their carrier (`· over Bluetooth RFCOMM`), an automatic dial gets the same 12-second budget as the manual Connect button when the channel is not yet known, a file that did not land is reported as not landed instead of as a completed transfer at a measured speed, a failed move no longer deletes the source, no percentage or byte count is invented, and the Phone pane can never be a folder on this PC wearing the phone’s name. New in 1.8.0: **Bluetooth actually connects, and says why when it does not** — the RFCOMM channel is remembered per handset so a warm dial skips the SDP lookup entirely, a phone whose service record is not visible is rescued by a *verified* channel sweep, every candidate is probed in parallel with per-device backoff instead of six serial 12-second dials, and a failed dial names its cause (`the phone published no SDP record for ChainIt`, `the phone refused the connection, so its ChainIt listener is not open`) in the Link tab and the log instead of leaving you guessing. From 1.7.0: the **phone’s battery** is drawn natively (gauge + charge/plug/temperature on the **Link** tab and in the status bar), a **Recent** tab lists every file that actually moved with who moved it and where it landed (kept in `%APPDATA%\ChainIt\transfer-history.json`, so it survives a restart), and the PC side is **no longer only `C:`** — press **Up** from the profile folder (or **Drives**) for Explorer’s *This PC* level, and any volume is addressable as `/D:`, `/E:`, including card readers, USB sticks and mapped shares. Dual-pane PC + `Z:\` browser, sortable columns, shell file-type icons, right-click menu, type-ahead filter, cut/copy/paste between devices, Link + Recent + About tabs. Built by **Qmer**. |
+| **Windows installer** | [`releases/ChainIt-Setup-2.0.0.exe`](./releases/ChainIt-Setup-2.0.0.exe) | ~1.96 MB | **v2.0.0** — Setup program with **no third-party packaging tool**: the stub carries the very same `ChainIt-Windows.exe` as an appended payload plus a SHA-256 trailer it verifies before touching disk, and it closes a running ChainIt before overwriting the exe (Windows locks a running image). Per-user install into `%LOCALAPPDATA%\Programs\ChainIt` (no UAC prompt), Desktop + Start Menu shortcuts, Apps & features entry with a working uninstaller that also removes the new settings/history files, `/S` silent. Built by **Qmer**. |
+| **Android 8.0 – 15.0+** | [`releases/ChainIt-Android.apk`](./releases/ChainIt-Android.apk) | ~724 KB | **v2.0.0 (`versionCode 11`)** — **the phone can now take a large file off the PC over Bluetooth at all.** It used to ask for the whole file in one request under a single 180-second deadline, which capped a “successful” save at roughly 50 MB over RFCOMM — and on Wi-Fi a link that dropped mid-file was reported to you as *Saved*, because nothing ever compared the bytes written with the length the PC had promised. The pull is now chunked (256 KiB over Bluetooth, 2 MiB over Wi-Fi), each piece verified against the digest the PC published for it, resumed from a `.chainit-part` file across attempts, and renamed into place only once the whole file matches the PC’s digest; the progress line reports a fraction of a measured total rather than a bare byte count. Uploads the phone *receives* are stored chunk-by-chunk at offsets it confirms, so a dropped push resumes instead of restarting, and a short store is truncated back to the last good offset and reported as out of space. An unsatisfiable range is refused with 416 rather than answered with an empty 206, `bytes=-N` means the last N bytes as the RFC says, and a body that cannot be delivered as promised ends the connection instead of leaving every later response on it mis-framed. The whole file is no longer hashed on every chunk request — a 2 GB download used to hash 2 TB, which made the “faster” pipeline slower than the one it replaced. And the build number the app reports is generated from the manifest at build time instead of being a hand-kept constant, which had drifted to “build 7” while the APK shipped `versionCode 10`. In 1.9.0 Bluetooth stopped paying for Wi-Fi that is not there: every request used to try the remembered LAN address first and burn up to 3.5 s on a socket that cannot exist before Bluetooth was attempted, once per listing, per download and per upload. The link that answered last is now tried first, the LAN attempt is skipped entirely when the phone has no IP network, the walk over paired devices is bounded at 16 s in total rather than 12 s per device, and a failure says which link was never tried and why. In 1.8.0 Bluetooth stopped being the transport that silently failed: the app now asks for **`BLUETOOTH_ADVERTISE`** at first run (without it the RFCOMM listener opens, looks healthy, and publishes no SDP record for the PC to find), names the missing permission verbatim instead of “could not open an RFCOMM channel”, dials the PC through **secure → insecure → explicit-channel** fallbacks, remembers which PC answered so the next push is one connect instead of a walk over every paired device, learns the PC's Bluetooth address from the `X-ChainIt-Pc-Bt` header on any reply, reports its own address and channel in the ping and the UDP beacon, and serves RFCOMM sessions through 64 KiB buffers instead of 8 KiB. From 1.7.0: the native PC browser gained **Drives** and **Recent shared**: *Drives* lists every volume the PC reports with its real free/total space (so `D:`, `E:`, a card reader or a mapped share are one tap away, not just the profile folder), and *Recent shared* reads the PC’s own persisted history — including files the phone pushed **while its screen was off** — and can save one to the phone again or ask the PC to open its folder in Explorer. The phone now also reports **charging state, plug and battery temperature**, and shows its own charge in a **BATTERY** tile. Still zero browsers/WebViews: V2+V3 signed Kotlin APK on the same certificate as every previous build, so it upgrades `com.chainit.android` in place; HTTP/1.1 keep-alive over Wi-Fi **or** Bluetooth RFCOMM; `connectedDevice` foreground service with a 9-minute Doze heartbeat, self-renewing wake lock and recents-swipe restart. Built by **Qmer**. |
 
 **Direct downloads (always the latest build on this branch):**
 - Windows (portable): <https://github.com/mubareksam/chainit/raw/main/releases/ChainIt-Windows.exe>
-- Windows (installer): <https://github.com/mubareksam/chainit/raw/main/releases/ChainIt-Setup-1.8.0.exe>
+- Windows (installer): <https://github.com/mubareksam/chainit/raw/main/releases/ChainIt-Setup-2.0.0.exe>
 - Android: <https://github.com/mubareksam/chainit/raw/main/releases/ChainIt-Android.apk>
 - Release manifest (version + SHA-256 of all three artifacts): [`releases/version.txt`](./releases/version.txt)
+
+### What is new in v2.0.0
+
+> **Both platforms.** Windows `2.0.0` (build 12) and Android `2.0.0` (`versionCode 11`).
+> One thing to get back: **a transfer that is interrupted has to continue, not start again** — and nothing may claim a
+> file arrived when a truncated one did. v1.8.0 made the offline link come up, v1.9.0 made it carry information rather
+> than only bytes, and v2.0.0 makes it carry *large files* in both directions with evidence. The defect-by-defect
+> write-up, with the protocol and the tests that pin it, is [`ARCHITECTURE.md`](./ARCHITECTURE.md) §11.
+
+**1. Every direction is chunked, resumable and verified — including the two that were not.**
+v1.7.0 chunked PC ← phone. The other three directions were still one request, one deadline, the whole file in RAM: an
+upload did `ss << ifs.rdbuf()` and then a single POST under 60 s, so it needed memory equal to the file, could not
+report progress because there was only one step, and when the deadline tripped — which any large file over RFCOMM does,
+always — every byte already sent was thrown away. The download pipeline skipped chunking entirely whenever it had one
+worker, which over Bluetooth is *always*, so the offline link got the slow path and the fragile one at once. All four
+directions now move in pieces the far end confirms: 256 KiB over Bluetooth, 2 MiB over IP, one worker on the radio and
+four on a network, with a per-chunk deadline derived from the transport instead of a fixed one. A drop at 70 % resumes
+at 70 %.
+
+**2. The phone can now take a large file off the PC over Bluetooth at all.**
+It asked for the whole file in one request under a single 180-second body deadline, which caps a "successful" save at
+roughly 50 MB over RFCOMM. And on Wi‑Fi it was worse than truncated: that path never compared the bytes it wrote with
+the `Content-Length` it had been promised, so a link that dropped half-way through a video was reported to you as
+**Saved** — a complete-looking file in Downloads that was not. It now pulls ranged pieces, verifies each against the
+SHA-256 the PC published for that piece, resumes from a `.chainit-part` file across attempts, and renames it into place
+only once the whole file matches the PC's digest. A short body is a failure on both links, and says how much arrived.
+
+**3. Nothing is held whole in memory any more, on either side.**
+The PC served its own files by reading them entirely into a `std::string`, so a 4 GB video cost 4 GB of RAM to send —
+and it ignored `Range`, which is why the phone had no way to ask for a piece. It streams from disk now and serves byte
+ranges properly, which is what makes (2) possible.
+
+**4. A live progress band, with a Cancel that keeps what already landed.**
+A transfer used to be a modal gap: the request went away, the UI showed nothing, and the only feedback was a toast
+written when it finished. Over Bluetooth a large file is minutes long, so "nothing happened and then it was done" is
+not an answer. The band is drawn natively on every tab and in the web client — on all four desktop tabs, the mobile
+route and the tray mini-panel, the same component everywhere, because two widgets reading one ledger will eventually
+disagree and then neither can be trusted. Every number in it is one the engine measured: the byte count is what the far
+end *confirmed*, the rate is that count over this transfer's own clock, the ETA is the remainder divided by that rate
+and is left out until a piece has landed. When the total is genuinely unknown the bar is indeterminate and the
+percentage is absent. **Cancel** stops after the piece in flight and keeps the confirmed bytes, so cancelling costs a
+chunk and not the file — 409 if nothing was in flight, because "cancelled" would otherwise be a claim about work that
+was not happening. The client also polls while a transfer is live or while its socket is down: a band frozen at
+"42 % · 3 MB/s" after the socket dropped is a claim about the present that nothing is measuring.
+
+**5. Integrity stopped being quadratic.**
+v1.9.0 published a whole-file SHA-256 on every file response. Combined with chunking that is catastrophic: a 2 GB file
+at 2 MiB chunks hashed **2 TB**, so the pipeline built to make transfers faster would have been far slower than the
+single request it replaced. The whole-file digest is now computed for a complete response, or on demand from the one
+probe that gates the assembled file. Every byte served still carries its own digest, so the guarantee is unchanged —
+only the redundant work went away.
+
+**6. A failure is a failure, at every layer.**
+`/api/vfs/transfer` answers `completed` / `partial` / `failed` / `awaiting_approval` with `problems[]`, `movedBytes`
+and `itemsLanded`, and a total failure is **502** rather than a 200 with `status:"failed"` in the body — a 200 is how a
+client that only checks the status code tells you the copy worked. A failed transfer writes **no history row**, because
+the Recent tab is a record of files that moved and a row for one that did not is a lie that outlives the failure. A
+`move` deletes its source only after the far end confirms the bytes. And ranges are honoured *exactly* or refused: a
+range past the end is **416** with the real size (never an empty 206, which would let the peer believe a piece
+landed), `bytes=-N` means the **last** N bytes, a multi-range request is served whole as a 200 rather than answered
+with a 206 that quietly drops everything after the first comma, and `Content-Length` is always stated so a client can
+tell a complete body from a truncated one.
+
+**7. The hotspot boost is no longer self-justifying, and a link you chose is respected.**
+The BLE → 5 GHz promotion was decided *after* a transfer, from `Math.max(totalBytes, 512 KB)` — so a 1 KB text file was
+promoted as "a large transfer (512 KB)", a sentence in the log describing a file that does not exist, and a transfer
+that had just **failed** still promoted the link on its way out, leaving you on a hotspot the engine had invented for
+itself. It also rewrote the simulated environment, so a `bt://` endpoint you pinned by hand was silently overridden and
+every later Bluetooth-specific policy stopped applying. The decision is now made before the bytes move, from the size
+actually measured, and a Bluetooth endpoint you pinned is treated as a decision: ChainIt offers the boost in the log
+and leaves your link alone.
+
+**8. A build number that cannot drift.**
+`BuildConfig` was a hand-written Kotlin object whose comment claimed the build injected it. Nothing did, so the
+manifest said `versionCode 10` while the app told its own user "build 7" and offered the updater 7 as the installed
+code. It is generated from the same manifest `aapt2` stamps into the APK now, and the build refuses to run if the
+manifest has no version.
+
+**9. Pinned by tests, and by deliberately broken builds.**
+`app/server/selftest.ts` grew two sections — §10 for the chunked, resumable pipeline and §11 for the ranged pull — and
+the suite is now 10 sections, all passing. Each new assertion was checked against a build with the corresponding
+behaviour removed: a chunk policy that ignored the transport, a cancel that was ignored, a resume that restarted, a
+suffix range served from the front, a 416 answered as an empty 206, and a per-piece history row. Every break was caught
+by the assertion that names it.
+
+### What is new in v1.9.0
+
+> **Both platforms.** Windows `1.9.0` (build 11) and Android `1.9.0` (`versionCode 10`).
+> One thing to get back: **Bluetooth has to be equivalent, not merely connected** — the same battery, both drives in
+> both directions, the same speed, and the same honesty when something fails. It is the transport that has to work
+> when there is no internet at all. The defect-by-defect write-up, with the line each fix removes, is
+> [`ARCHITECTURE.md`](./ARCHITECTURE.md) §7.13.
+
+**1. The phone’s battery now reaches the PC over Bluetooth — and says that it did.**
+Battery telemetry had exactly one writer: the ping over an IP transport. The UDP beacon carried the same fields and
+Windows discarded all of them except the Bluetooth address, so with no Wi-Fi at all the card sat on *"awaiting the
+phone’s first report"* while the handset was paired, listening and answering. Both arrivals now fold into one
+function, and the reading records which link carried it: the Link tab row is now labelled `Battery via Bluetooth` and
+reads `86% · mains (AC) · 31.5 °C · just now`, and the preview client tags the same reading `over Bluetooth RFCOMM`.
+(The old row appended *"charging from mains (AC)"* to a 304 px column, so the temperature and the age were ellipsised
+away — the carrier name is in the label because the value was already full.)
+
+**2. No number is invented, anywhere.**
+The percentage used to default to a literal **88**, so a phone that answered *without* reporting its battery was
+drawn as a healthy 88 % gauge in a healthy colour. The temperature was read with an integer parser, which turned a
+real `36.5 °C` into `36`. A phone-to-phone transfer defaulted to `1024` bytes and a local copy to `4096`, and a speed
+was then derived from those. An unreported value is now absent, and the UI says *"not reported"* instead of drawing a
+number nobody measured.
+
+**3. The automatic dial gets the same budget as the manual one.**
+Discovery handed every candidate 3 seconds while the Connect button got 12 — and a cold dial is an SDP lookup, an ACL
+page and a connect, all drawn from one shared deadline. So the path that runs on its own, which is the *only* path you
+get when there is no internet and you are waiting for it to link up, was the strictest one in the program; its
+failures fed a backoff out to 30 s, and the channel cache only fills on success, so a cold radio could fail forever
+and never earn the fast path. The budget now comes from whether the channel is known — 3 s warm, 12 s cold — and the
+probes run in parallel, so one cold cycle costs 12 s exactly once.
+
+**4. A transfer that moved nothing no longer reports `completed`.**
+`/api/vfs/transfer` answered `{"status":"completed"}` whatever happened, logged *"Completed over bluetooth at
+N MB/s"*, and wrote a history row for a file that never left the PC — because a failed upload returned *the length of
+the buffer it had tried to send* rather than what the phone confirmed. Both directions now report only what the far
+end confirmed, the answer is `completed` / `partial` / `failed` with the real causes listed, a total failure is a
+**502**, and files that did not land are not recorded in history at all.
+
+**5. A failed move keeps your file.**
+A "move" to the phone deleted the PC’s original as soon as the upload call returned — including when it returned
+nothing, which over Bluetooth destroyed the only copy. The phone→PC move deleted every phone-side source regardless
+of what arrived. Sources are now removed only after a confirmed transfer, the phone-side delete lists only paths that
+actually landed, and a delete that then fails is reported as a duplication rather than swallowed.
+
+**6. The Phone pane can never be a folder on your PC wearing the phone’s name.**
+With no phone reachable, phone browsing used to fall back to `<profile>\.chainit\sibling-staging` — a folder **on this
+PC**, pre-populated with `DCIM\Camera`, `Download` and `Documents` — and serve it as the handset. Browsing it still
+works as offline scratch space, but every response is labelled `simulated: true` with a notice naming the folder, and
+anything that would change or hand over a file is refused with a **503** and the actual cause, including the last
+Bluetooth dial error.
+
+**7. On the phone, Bluetooth stops paying for Wi-Fi that is not there.**
+Every operation tried the LAN first, and the LAN address is *remembered* in preferences, so it stayed non-blank long
+after Wi-Fi was gone: each listing, download and upload burned up to 3.5 s on a socket that cannot exist before
+Bluetooth was attempted. The link that answered last is now tried first, the LAN attempt is skipped entirely when the
+phone has no IP network (`ACCESS_NETWORK_STATE` was already granted), the walk over paired devices is bounded at 16 s
+in total instead of 12 s per device, and a failure names the link that was never tried and why.
+
+**8. Proven, not asserted.**
+`selftest.ts` §9 pins the parity property: with every IP transport switched off, a `bt://` link must come up, must
+carry live battery naming Bluetooth as its carrier, must report the percentage the phone actually gave, and must
+refuse a phone-targeted transfer **without recording it**. Two negative tests were run to prove the assertions bite —
+removing the carrier fails with `actual: 'wifi_lan', expected: 'bluetooth'`, and removing the refusal fails with
+`actual: 200`. **There is no Bluetooth radio in this build environment**, so the native changes are verified by
+compilation, by review against the line each one names, and by that contract test — never by a real RFCOMM session
+with a handset.
 
 ### What is new in v1.8.0
 
@@ -184,11 +336,12 @@ needed Wi-Fi even when Bluetooth was paired and working, and nothing about the e
    `ChainItFileProvider` are present in the final `classes.dex` (211 first-party classes, still
    invokedynamic-free).
 
-**How to tell which build you are actually running:** on Windows open the **About** tab — v1.8.0 reads
-`Version 1.8.0 (build 10) · native Win32 · no browser, no runtime`, has **four** tabs (`Files`, `Link`, `Recent`, `About`),
-a **Drives** button in the Files toolbar, and a **Bluetooth RFCOMM link** card on the Link tab whose last row is either
-`Phone reports itself as bt://…` or `Last dial failed — <the actual cause>`; v1.7.0 reads `1.7.0 (build 9)` and has no
-such row. On the phone, the Bluetooth line reads `Bluetooth RFCOMM: LIVE (secure channel 7)` plus `PC dials: bt://…:7`
+**How to tell which build you are actually running:** on Windows open the **About** tab — v2.0.0 reads
+`Version 2.0.0 (build 12) · native Win32 · no browser, no runtime`, has **four** tabs (`Files`, `Link`, `Recent`, `About`),
+a **Drives** button in the Files toolbar, a **Bluetooth RFCOMM link** card on the Link tab whose last row is either
+`Phone reports itself as bt://…` or `Last dial failed — <the actual cause>`, and a battery row whose label names the
+link that carried the reading — `Battery via Bluetooth` when the offline link did; v1.8.0 reads `1.8.0 (build 10)`,
+says only `Phone battery`, and has no carrier clause, and v1.7.0 reads `1.7.0 (build 9)` and has no such row at all. On the phone, the Bluetooth line reads `Bluetooth RFCOMM: LIVE (secure channel 7)` plus `PC dials: bt://…:7`
 when the listener is published, and names the missing permission when it is not; v1.7.0 and older could only say
 `re-arming — Could not open an RFCOMM channel`. On the phone,
 **Browse PC files** must open a dark ChainIt screen whose header says **PC FILES** with **Drives** and **Recent shared**
@@ -482,7 +635,7 @@ ChainIt automatically detects and scores whichever connection is fastest—no "C
 
 | Path | Description |
 | :--- | :--- |
-| [`releases/`](./releases) | Compiled final deliverables: `ChainIt-Windows.exe`, `ChainIt-Setup-1.8.0.exe` (installer) & `ChainIt-Android.apk` (v1.8.0 / `versionCode 9`), plus `version.txt` |
+| [`releases/`](./releases) | Compiled final deliverables: `ChainIt-Windows.exe`, `ChainIt-Setup-2.0.0.exe` (installer) & `ChainIt-Android.apk` (v2.0.0 / `versionCode 11`), plus `version.txt` |
 | [`installer/`](./installer) | The Windows setup program: `build-installer.sh` compiles `windows/src/chainit_installer.cpp`, `pack_installer.py` appends the payload + 52-byte SHA-256 trailer |
 | [`windows/src/chainit_installer.cpp`](./windows/src/chainit_installer.cpp) | Self-contained setup stub: reads its own trailer, verifies SHA-256, installs per-user, writes shortcuts + Apps & features uninstaller, `/S` silent mode |
 | [`ARCHITECTURE.md`](./ARCHITECTURE.md) | Complete protocol (`CHNP/1.0`), transport scoring formula, Sibling crypto, and VFS design |

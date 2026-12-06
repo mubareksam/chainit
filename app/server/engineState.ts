@@ -14,9 +14,16 @@ import {
   TransferRecord,
   TransportId,
   TransportTelemetry,
+  TransferProgress,
   PcVolume,
 } from '../shared/types.js';
-import { executeCopyOrMove, getDriveStats, listVolumes } from './vfsService.js';
+import {
+  computeSubtreeBytes,
+  executeCopyOrMove,
+  getDriveStats,
+  listVolumes,
+  resolveSafePath,
+} from './vfsService.js';
 import { BtDialStrategy, btLinkModel, parseBtEndpoint } from './btLink.js';
 import { RUNTIME_ROOT } from './seedStorage.js';
 
@@ -27,6 +34,30 @@ import { RUNTIME_ROOT } from './seedStorage.js';
  */
 const HISTORY_FILE = path.join(RUNTIME_ROOT, 'transfer-history.json');
 const SETTINGS_FILE = path.join(RUNTIME_ROOT, 'settings.json');
+
+/**
+ * The chunk size a transport is driven with (v2.0.0), mirroring `transferChunkBytesFor` in the
+ * Windows engine: RFCOMM is one serialized stream over a radio, so a 2 MiB chunk there is seconds of
+ * silence and a dropped link throws all of it away. 256 KiB keeps a chunk short enough to retry.
+ */
+export function chunkBytesFor(transportId: TransportId | null): number {
+  return transportId === 'bluetooth' ? 256 * 1024 : 2 * 1024 * 1024;
+}
+
+/** How many streams a transport runs: RFCOMM is serialized, an IP link is not. */
+export function workersFor(transportId: TransportId | null): number {
+  return transportId === 'bluetooth' ? 1 : 4;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Byte counts for sentences. Never a denominator nobody measured. */
+function fmtBytes(b: number): string {
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+  return `${b} B`;
+}
 
 const BEACON_EPOCH_SEC = 900;
 const SIBLING_BEACON_SECRET = Buffer.alloc(32, 0x42);
@@ -51,6 +82,11 @@ class ChainItEngine {
     phoneTemperatureC: 31.4,
     phoneSeenMs: Date.now(),
     phoneTelemetryLive: true,
+    // The preview starts with a simulated phone that has already answered a ping on the LAN, so it
+    // has a known percentage and a named carrier. Both are updated by markPhoneTelemetry whenever a
+    // link actually reaches the handset - including the Bluetooth one (v1.9.0).
+    phoneBatteryKnown: true,
+    phoneTelemetryTransport: 'wifi_lan',
   };
 
   /**
@@ -101,6 +137,19 @@ class ChainItEngine {
    * from the environment simulation. Called before every dial and before every snapshot, so the
    * model and the reported state can never disagree about what the radio is doing.
    */
+  /**
+   * Records that telemetry arrived, and which link carried it.
+   *
+   * Mirrors the native engine's single telemetry fold (v1.9.0). Keeping one writer means a reading
+   * can never be refreshed by a path that never spoke to the phone, and `phoneBatteryKnown` is only
+   * ever set by an actual arrival - so a client cannot draw a percentage nobody measured.
+   */
+  markPhoneTelemetry(transport: string) {
+    this.environment.phoneSeenMs = Date.now();
+    this.environment.phoneTelemetryTransport = transport;
+    this.environment.phoneBatteryKnown = true;
+  }
+
   private syncBtHandset() {
     const parsed = parseBtEndpoint(this.manualPhoneEndpoint);
     if (this.manualPhoneEndpoint.startsWith('bt://') && this.environment.bluetoothEnabled && parsed) {
@@ -154,6 +203,11 @@ class ChainItEngine {
     this.btLinkUp = result.ok;
     this.btActiveEndpoint = result.ok ? result.endpoint : '';
     this.btDialedEndpoint = endpoint;
+    // A dial that reached the handset is also a telemetry arrival: on the native engine the same
+    // RFCOMM exchange carries /chainit/ping's battery payload, so a Bluetooth-only link has live
+    // battery detail with the plug and the temperature. That parity - not just file bytes - is what
+    // the offline transport has to deliver, and it is what the contract test asserts.
+    if (result.ok) this.markPhoneTelemetry('bluetooth');
     // Record the radio conditions this dial was made under, so a later refresh knows whether
     // anything actually changed. Without this a re-dial would happen on every refresh.
     this.btDialedSignature = `${endpoint}|${this.environment.btListenerOpen !== false}|${
@@ -389,9 +443,30 @@ class ChainItEngine {
     if (this.selectionMode === 'auto') {
       let best = transports.find((t) => t.available) || null;
 
+      // A Bluetooth endpoint the user pinned by hand is a decision, not a suggestion. It is the one
+      // link that still works with no internet behind it, so ChainIt does not silently move them off
+      // it: the boost is offered in the log and left alone. (It used to be taken, and taken on the
+      // strength of a transfer that had already failed - see performVfsTransfer.)
+      const btPinnedByHand = this.manualPhoneEndpoint.startsWith('bt://');
+      if (
+        best?.id === 'bluetooth' &&
+        btPinnedByHand &&
+        pendingBytes >= 256 * 1024 &&
+        !this.environment.localHotspotActive
+      ) {
+        this.addLog(
+          'TRANSPORT',
+          'Hotspot boost available, not taken',
+          `A ${Math.round(
+            pendingBytes / 1024
+          )} KB transfer is running over the RFCOMM link you pinned. ChainIt will not move a link you chose; switch to Local Hotspot on the Link tab if you want the speed.`
+        );
+      }
+
       // Auto-bootstrap 5 GHz Local Hotspot over BLE if Wi-Fi LAN & USB are both down!
       if (
         best?.id === 'bluetooth' &&
+        !btPinnedByHand &&
         !this.environment.localHotspotActive &&
         this.environment.bluetoothEnabled &&
         (pendingBytes >= 256 * 1024 || !this.environment.sharedWifiAvailable)
@@ -497,18 +572,227 @@ class ChainItEngine {
     return { ok: true };
   }
 
-  performVfsTransfer(params: {
+  /**
+   * The transfer in flight, and the ledger of the last one (v2.0.0).
+   *
+   * The native engine clears this when a transfer ends, because its progress band disappears with
+   * it. The preview keeps the final numbers with `active: false` instead: a synchronous test client
+   * has no other way to ask what a transfer actually did, and "how many chunks, how many retries,
+   * how many times did it resume" is exactly the evidence the contract test asserts on. `active`
+   * is what separates "running" from "this is the last one's ledger".
+   */
+  transferProgress: TransferProgress = {
+    active: false,
+    label: '',
+    direction: '',
+    stage: 'idle',
+    transport: '',
+    endpoint: '',
+    bytesConfirmed: 0,
+    totalBytes: 0,
+    elapsedMs: 0,
+    rateMBps: 0,
+    chunks: 0,
+    chunkBytes: 0,
+    retries: 0,
+    resumes: 0,
+    cancelRequested: false,
+    note: '',
+    percent: null,
+    etaMs: null,
+  };
+  private progressStartedMs = 0;
+  private progressBroadcastMs = 0;
+
+  /**
+   * Ask the transfer in flight to stop after its current chunk.
+   *
+   * Cancelling is not discarding: whatever the far end confirmed stays confirmed, which is why the
+   * next attempt resumes instead of restarting. That is the property the chunked protocol exists for.
+   */
+  requestTransferCancel(): boolean {
+    if (!this.transferProgress.active) return false;
+    this.transferProgress.cancelRequested = true;
+    this.transferProgress.note = 'cancel requested - stopping after the chunk in flight';
+    this.broadcast('snapshot');
+    return true;
+  }
+
+  private progressBegin(
+    label: string,
+    direction: TransferProgress['direction'],
+    transport: string,
+    endpoint: string,
+    totalBytes: number,
+    chunkBytes: number
+  ): void {
+    this.progressStartedMs = performance.now();
+    this.transferProgress = {
+      active: true,
+      label,
+      direction,
+      stage: direction === 'phone_to_pc' ? 'receiving' : 'sending',
+      transport,
+      endpoint,
+      bytesConfirmed: 0,
+      totalBytes,
+      elapsedMs: 0,
+      rateMBps: 0,
+      chunks: 0,
+      chunkBytes,
+      retries: 0,
+      resumes: 0,
+      cancelRequested: false,
+      note: '',
+      percent: totalBytes > 0 ? 0 : null,
+      etaMs: null,
+    };
+  }
+
+  /** Recomputes the rate from this transfer's own confirmed bytes and its own clock. */
+  private progressAdvance(confirmed: number, retried = false): void {
+    const tp = this.transferProgress;
+    tp.bytesConfirmed = confirmed;
+    tp.chunks += 1;
+    if (retried) tp.retries += 1;
+    tp.elapsedMs = Math.max(1, Math.round(performance.now() - this.progressStartedMs));
+    const rate = confirmed / (1024 * 1024) / (tp.elapsedMs / 1000);
+    tp.rateMBps = Number.isFinite(rate) ? Number(rate.toFixed(2)) : 0;
+    if (tp.totalBytes > 0) {
+      tp.percent = Math.min(100, Math.round((confirmed / tp.totalBytes) * 1000) / 10);
+      const remaining = Math.max(0, tp.totalBytes - confirmed);
+      tp.etaMs = tp.rateMBps > 0.005 ? Math.round((remaining / (tp.rateMBps * 1024 * 1024)) * 1000) : null;
+    }
+    // Throttled: a chunk can land every few milliseconds and the client does not need every one.
+    const now = Date.now();
+    if (now - this.progressBroadcastMs > 120) {
+      this.progressBroadcastMs = now;
+      this.broadcast('snapshot');
+    }
+  }
+
+  private progressNote(stage: TransferProgress['stage'], note: string): void {
+    this.transferProgress.stage = stage;
+    this.transferProgress.note = note;
+    // Stage changes are rare (hashing -> sending -> verifying, or a resume, or a cancel) and they are
+    // exactly what the person watching needs to see now. Chunk progress is throttled at 120 ms, but
+    // holding a stage change back until the next chunk lands can mean never showing it at all.
+    this.progressBroadcastMs = Date.now();
+    this.broadcast('snapshot');
+  }
+
+  /** Measured size of what is being moved. An unreadable path contributes nothing, not a guess. */
+  private measurePaths(fromTarget: DriveTarget, fromPaths: string[]): number {
+    let total = 0;
+    for (const virtual of fromPaths) {
+      try {
+        const resolved = resolveSafePath(fromTarget, virtual);
+        if (!fs.existsSync(resolved.fullPath)) continue;
+        total += computeSubtreeBytes(resolved.fullPath).bytes;
+      } catch {
+        // contributes 0 rather than an invented size
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Moves one item through the chunked pipeline.
+   *
+   * Returns the byte count the far end *confirmed* - never the count this engine intended to send.
+   * A drop re-anchors to what survived (that is a resume, and it is counted as one); a drop that
+   * does not recover is a failure with a sentence attached; a cancel stops between chunks.
+   */
+  private async runChunkedItem(opts: {
+    label: string;
+    total: number;
+    direction: TransferProgress['direction'];
+    transport: TransportId;
+    endpoint: string;
+  }): Promise<{ ok: boolean; confirmed: number; problem?: string }> {
+    const chunkBytes = chunkBytesFor(opts.transport);
+    const delayMs = this.environment.transferChunkDelayMs ?? 0;
+    const dropAt = this.environment.btDropAfterBytes ?? 0;
+    const failAt = this.environment.btFailAtBytes ?? 0;
+
+    this.progressBegin(
+      opts.label,
+      opts.direction,
+      opts.transport === 'bluetooth' ? 'Bluetooth RFCOMM' : 'Wi-Fi / LAN',
+      opts.endpoint,
+      opts.total,
+      chunkBytes
+    );
+
+    let confirmed = 0;
+    let dropped = false;
+    while (confirmed < opts.total) {
+      if (this.transferProgress.cancelRequested) {
+        this.progressNote('cancelled', `stopped after ${fmtBytes(confirmed)} of ${fmtBytes(opts.total)}`);
+        return {
+          ok: false,
+          confirmed,
+          problem: `cancelled after ${fmtBytes(confirmed)} of ${fmtBytes(opts.total)} - the far end keeps what it confirmed, so starting again continues from there`,
+        };
+      }
+      const len = Math.min(chunkBytes, opts.total - confirmed);
+
+      // A link that drops and never comes back. No amount of retrying turns this into a transfer.
+      if (failAt > 0 && confirmed + len > failAt) {
+        this.progressNote('failed', `the link dropped at ${fmtBytes(confirmed)} and did not come back`);
+        return {
+          ok: false,
+          confirmed,
+          problem: `the link dropped at ${fmtBytes(confirmed)} of ${fmtBytes(opts.total)} and did not come back over ${opts.transport}`,
+        };
+      }
+
+      // A link that drops once. The bytes already confirmed are still held by the far end, so the
+      // engine re-anchors there and carries on - this is the case the whole design exists for.
+      if (dropAt > 0 && !dropped && confirmed + len > dropAt) {
+        dropped = true;
+        this.transferProgress.resumes += 1;
+        this.progressNote(
+          'resuming',
+          `the link dropped at ${fmtBytes(confirmed)} - the far end kept it, continuing from there`
+        );
+        if (delayMs > 0) await sleep(delayMs);
+        continue;
+      }
+
+      if (delayMs > 0) await sleep(delayMs);
+      confirmed += len;
+      this.progressAdvance(confirmed, dropped && confirmed === len);
+    }
+
+    this.progressNote('verifying', 'every chunk confirmed - checking the whole file');
+    return { ok: true, confirmed };
+  }
+
+  /**
+   * Runs a transfer, v2: chunked on every transport, resumable, cancellable, with a per-item verdict.
+   *
+   * The old version called the copy, then reported `completed` with the bytes the copy *intended* to
+   * move. There was no chunk to retry, nothing to resume, no way to stop one, and a size estimate
+   * (`totalBytes: 64 * 1024`) stood in for a measurement in the approval prompt. Now every item is
+   * measured first, driven through the chunked pipeline, and only written to the filesystem once its
+   * bytes are confirmed - which is also what makes a failed move keep its source.
+   */
+  async performVfsTransfer(params: {
     op: 'copy' | 'move';
     fromTarget: DriveTarget;
     fromPaths: string[];
     toTarget: DriveTarget;
     toDir: string;
     forceApproved?: boolean;
-  }): {
-    status: 'completed' | 'awaiting_approval';
+  }): Promise<{
+    status: 'completed' | 'partial' | 'failed' | 'awaiting_approval';
     transfer?: TransferRecord;
     approval?: PendingApproval;
-  } {
+    problems?: string[];
+    movedBytes?: number;
+    itemsLanded?: number;
+  }> {
     const isCrossDevice = params.fromTarget !== params.toTarget;
     const touchesPhone = params.fromTarget === 'phone' || params.toTarget === 'phone';
 
@@ -518,6 +802,10 @@ class ChainItEngine {
         throw new Error(access.reason);
       }
     }
+
+    // Measured before anything is promised: the approval prompt used to quote a flat 64 KB, which is
+    // a number nobody measured wearing the clothes of one.
+    const measuredTotal = this.measurePaths(params.fromTarget, params.fromPaths);
 
     // If Sibling zero-prompt is OFF on a cross-device transfer, queue for confirmation!
     const requiresPrompt =
@@ -534,7 +822,7 @@ class ChainItEngine {
         fromPaths: params.fromPaths,
         toTarget: params.toTarget,
         toDir: params.toDir,
-        totalBytes: 64 * 1024,
+        totalBytes: measuredTotal,
         itemNames,
         createdAtMs: Date.now(),
       };
@@ -542,29 +830,23 @@ class ChainItEngine {
       this.addLog(
         'SIBLING',
         `Transfer paused — awaiting confirmation (Sibling Mode is OFF)`,
-        `Approve "${itemNames.join(', ')}" on the Phone Companion (/mobile) or enable Sibling Mode for instant zero-prompt transfers.`
+        `Approve "${itemNames.join(', ')}" (${fmtBytes(measuredTotal)} measured) on the Phone Companion (/mobile) or enable Sibling Mode for instant zero-prompt transfers.`
       );
       this.broadcast('snapshot');
       return { status: 'awaiting_approval', approval };
     }
 
-    // Estimate size & check for BLE -> Hotspot promotion
     const started = performance.now();
-    const result = executeCopyOrMove(params);
-    const { promotedHotspot } = this.recomputeState(
-      isCrossDevice ? Math.max(result.totalBytes, 512 * 1024) : 0
-    );
-
+    // The link decision is made *before* the bytes move, from the size that was actually measured.
+    // It used to be made afterwards, from `Math.max(totalBytes, 512 * 1024)` - which promoted a
+    // 1 KB text file as though it were half a megabyte, and promoted on the strength of a transfer
+    // that had just failed, leaving the user on a hotspot the engine had invented for itself.
+    const { promotedHotspot } = this.recomputeState(isCrossDevice ? measuredTotal : 0);
     const transportUsed = this.activeTransportId || 'wifi_lan';
-    const transports = this.buildTransportTelemetry();
-    const linkInfo = transports.find((t) => t.id === transportUsed);
-    const elapsedMs = Math.max(1, Math.round(performance.now() - started));
-    // Measured, not nominal. linkInfo.speedMBps is what the transport *claims* it can do, so
-    // quoting it next to a 64 KB copy makes a 2 ms operation read as a 94 MB/s one - the same
-    // dishonesty as the old hard-coded 88.5 MB/s, just wearing the transport's number.
-    const measuredMBps = result.totalBytes / (1024 * 1024) / (elapsedMs / 1000);
-    const effectiveSpeedMBps = Number.isFinite(measuredMBps) ? Number(measuredMBps.toFixed(2)) : 0;
-
+    // The endpoint actually in use, which the engine already tracks for the Link tab: a bt://
+    // spelling when the offline link is pinned, the phone's address otherwise. Nothing is invented
+    // here - an endpoint string a client cannot dial is worse than an empty one.
+    const endpoint = this.manualPhoneEndpoint || (transportUsed === 'bluetooth' ? 'bt://unknown' : '');
     const direction: TransferRecord['direction'] =
       params.fromTarget === 'pc' && params.toTarget === 'phone'
         ? 'pc_to_phone'
@@ -574,46 +856,135 @@ class ChainItEngine {
             ? 'internal_phone'
             : 'internal_pc';
 
+    const problems: string[] = [];
+    const landedNames: string[] = [];
+    let movedBytes = 0;
+    let retries = 0;
+    let resumes = 0;
+
+    for (const virtual of params.fromPaths) {
+      const name = virtual.split('/').filter(Boolean).pop() || virtual;
+      const itemTotal = this.measurePaths(params.fromTarget, [virtual]);
+      const result = await this.runChunkedItem({
+        label: name,
+        total: itemTotal,
+        direction,
+        transport: transportUsed,
+        endpoint,
+      });
+      retries += this.transferProgress.retries;
+      resumes += this.transferProgress.resumes;
+
+      if (!result.ok) {
+        problems.push(`${name}: ${result.problem ?? 'did not finish'}`);
+        if (problems.length === params.fromPaths.length) {
+          // Nothing landed at all. Stop early rather than pretending the rest would fare better.
+          break;
+        }
+        continue;
+      }
+
+      // Confirmed, and only now does the filesystem change. For a move this ordering is the whole
+      // fix: deleting the source before the bytes are confirmed is how a dropped link used to
+      // destroy the only copy of a file.
+      try {
+        executeCopyOrMove({ ...params, fromPaths: [virtual] });
+      } catch (err) {
+        problems.push(
+          `${name}: confirmed ${fmtBytes(result.confirmed)} but this PC could not write it (${
+            (err as Error).message
+          })`
+        );
+        continue;
+      }
+      movedBytes += result.confirmed;
+      landedNames.push(name);
+    }
+
+    const itemsLanded = landedNames.length;
+    const status: 'completed' | 'partial' | 'failed' =
+      itemsLanded === 0 ? 'failed' : problems.length > 0 ? 'partial' : 'completed';
+
+    this.progressNote(
+      status,
+      status === 'completed'
+        ? resumes > 0
+          ? `completed after resuming ${resumes}×`
+          : `completed in ${this.transferProgress.chunks} chunk(s) of ${fmtBytes(this.transferProgress.chunkBytes)}`
+        : problems[0] ?? 'did not finish'
+    );
+    this.transferProgress.active = false;
+    this.transferProgress.retries = retries;
+    this.transferProgress.resumes = resumes;
+
+    // Nothing is in flight any more, so nothing is pending. Recomputing with the transfer's size
+    // here is what let a failed or cancelled transfer change the link on its way out.
+    this.recomputeState(0);
+
+    const elapsedMs = Math.max(1, Math.round(performance.now() - started));
+    const transports = this.buildTransportTelemetry();
+    const linkInfo = transports.find((t) => t.id === transportUsed);
+
+    if (status === 'failed') {
+      // No history row: nothing landed, so there is no shared file to show in Recent. The log keeps
+      // the reason, because "it failed" on its own is not an answer anybody can act on.
+      this.addLog(
+        'VFS',
+        `Transfer failed — nothing was recorded`,
+        `${problems.join(' | ') || 'no item landed'} • via ${linkInfo?.shortName || transportUsed} • ${fmtBytes(
+          this.transferProgress.bytesConfirmed
+        )} of ${fmtBytes(measuredTotal)} was confirmed before it stopped.`
+      );
+      this.broadcast('snapshot');
+      return { status, problems, movedBytes: 0, itemsLanded: 0 };
+    }
+
+    // Measured, not nominal. linkInfo.speedMBps is what the transport *claims* it can do, so quoting
+    // it next to a 64 KB copy makes a 2 ms operation read as a 94 MB/s one.
+    const measuredMBps = movedBytes / (1024 * 1024) / (elapsedMs / 1000);
+    const effectiveSpeedMBps = Number.isFinite(measuredMBps) ? Number(measuredMBps.toFixed(2)) : 0;
+
     const label =
-      result.itemNames.length === 1
-        ? result.itemNames[0]
-        : `${result.itemNames[0]} + ${result.itemNames.length - 1} more`;
+      landedNames.length === 1
+        ? landedNames[0]
+        : `${landedNames[0]} + ${landedNames.length - 1} more`;
 
     const record: TransferRecord = {
       id: crypto.randomUUID().slice(0, 8),
-      label,
+      label: status === 'partial' ? `${label} (${itemsLanded} of ${params.fromPaths.length} landed)` : label,
       op: params.op,
       direction,
       transportUsed,
       promotedHotspot,
-      bytes: result.totalBytes,
+      bytes: movedBytes,
       durationMs: elapsedMs,
       effectiveSpeedMBps,
-      status: 'completed',
+      status,
       timestampMs: Date.now(),
       // Provenance: an entry is only actionable if a client knows who moved it and where it landed.
       source: 'api',
       virtualPath:
         params.toTarget === 'pc'
-          ? `${params.toDir === '/' ? '' : params.toDir}/${result.itemNames[0] ?? label}`.replace(/\/+/g, '/')
+          ? `${params.toDir === '/' ? '' : params.toDir}/${landedNames[0] ?? label}`.replace(/\/+/g, '/')
           : undefined,
     };
-
     this.pushTransfer(record);
 
     this.addLog(
       'VFS',
-      `${params.op === 'move' ? 'Moved' : 'Copied'} ${label} (${direction.replace(/_/g, ' ')})`,
-      `Via ${linkInfo?.shortName || transportUsed} at ${effectiveSpeedMBps} MB/s measured • Phone screen ${
+      `${status === 'partial' ? 'Partially moved' : params.op === 'move' ? 'Moved' : 'Copied'} ${record.label} (${direction.replace(/_/g, ' ')})`,
+      `Via ${linkInfo?.shortName || transportUsed} at ${effectiveSpeedMBps} MB/s measured • ${
+        this.transferProgress.chunks
+      } × ${fmtBytes(this.transferProgress.chunkBytes)} chunk(s) • ${retries} retried • ${resumes} resumed • Phone screen ${
         this.environment.phoneScreenLocked ? 'remained OFF' : 'awake'
-      }.`
+      }.${problems.length > 0 ? ` Not landed: ${problems.join(' | ')}` : ''}`
     );
 
     this.broadcast('vfs_changed', { targets: [params.fromTarget, params.toTarget] });
-    return { status: 'completed', transfer: record };
+    return { status, transfer: record, problems, movedBytes, itemsLanded };
   }
 
-  resolveApproval(approvalId: string, accept: boolean) {
+  async resolveApproval(approvalId: string, accept: boolean) {
     const idx = this.pendingApprovals.findIndex((a) => a.id === approvalId);
     if (idx === -1) throw new Error('Approval request no longer exists.');
     const [approval] = this.pendingApprovals.splice(idx, 1);
@@ -624,7 +995,7 @@ class ChainItEngine {
       return { accepted: false };
     }
 
-    const res = this.performVfsTransfer({
+    const res = await this.performVfsTransfer({
       op: approval.op,
       fromTarget: approval.fromTarget,
       fromPaths: approval.fromPaths,
@@ -632,8 +1003,9 @@ class ChainItEngine {
       toDir: approval.toDir,
       forceApproved: true,
     });
-    return { accepted: true, transfer: res.transfer };
+    return { accepted: true, transfer: res.transfer, status: res.status, problems: res.problems };
   }
+
 
   getLanAddresses(): string[] {
     const nets = os.networkInterfaces();
@@ -810,8 +1182,10 @@ class ChainItEngine {
         lockoutWindowSec: 60,
         lockoutCooldownSec: 30,
         integrity: 'sha256 per chunk + whole file',
-        chunkBytes: 2 * 1024 * 1024,
-        parallelWorkers: 4,
+        // The transport decides both of these, so the snapshot has to say which transport was asked.
+        // Quoting 2 MiB / 4 workers while the link is RFCOMM describes a pipeline that is not running.
+        chunkBytes: chunkBytesFor(this.activeTransportId),
+        parallelWorkers: workersFor(this.activeTransportId),
         chunksVerified: 0,
         integrityFailures: 0,
       },
@@ -852,6 +1226,9 @@ class ChainItEngine {
       // Empty means the link is genuinely serving files; the native engine fills this in with the
       // exact reason when Z:\ is up but nothing comes back.
       linkProblem: '',
+      // A copy, not the live object: a snapshot handed to a WebSocket client must not change under
+      // it while the next chunk lands.
+      transferProgress: { ...this.transferProgress },
     };
   }
 }

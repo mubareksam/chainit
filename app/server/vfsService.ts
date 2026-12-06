@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DriveStats, DriveTarget, PcVolume, VfsItem } from '../shared/types.js';
@@ -410,4 +411,72 @@ export function deleteVfsItems(target: DriveTarget, itemPaths: string[]): number
     }
   }
   return deleted;
+}
+
+/**
+ * One RFC 7233 range, parsed exactly or refused.
+ *
+ * "Exactly or refused" is the whole point. A 206 whose body starts somewhere other than where its
+ * Content-Range says is silent corruption: the peer can only catch it by failing a hash, after
+ * burning every retry it has. So a request this server cannot honour byte for byte is served whole
+ * as a 200 (a multi-range request, which would otherwise quietly drop everything after the first
+ * comma) or answered 416 (a range past the end, which is what a stale resume looks like).
+ *
+ * `bytes=-N` is the suffix form - the LAST N bytes - and is not the same request as `bytes=0-N`.
+ */
+export function parseRangeHeader(
+  header: string | undefined,
+  size: number
+): { start: number; end: number; partial: boolean; unsatisfiable: boolean } {
+  const whole = { start: 0, end: Math.max(0, size - 1), partial: false, unsatisfiable: false };
+  if (!header || size <= 0) return whole;
+  const trimmed = header.trim();
+  if (!trimmed.startsWith('bytes=') || trimmed.includes(',')) return whole;
+  const spec = trimmed.slice('bytes='.length);
+  const dash = spec.indexOf('-');
+  if (dash < 0) return whole;
+  const headTxt = spec.slice(0, dash).trim();
+  const tailTxt = spec.slice(dash + 1).trim();
+  const digits = (t: string): boolean => t.length > 0 && /^\d+$/.test(t);
+
+  if (headTxt === '' && digits(tailTxt)) {
+    const n = Number(tailTxt);
+    if (!(n > 0)) return whole;
+    return { start: Math.max(0, size - n), end: size - 1, partial: true, unsatisfiable: false };
+  }
+  if (!digits(headTxt)) return whole;
+  const head = Number(headTxt);
+  if (head > size - 1) {
+    return { start: head, end: size - 1, partial: true, unsatisfiable: true };
+  }
+  const end = digits(tailTxt) && Number(tailTxt) >= head && Number(tailTxt) < size
+    ? Number(tailTxt)
+    : size - 1;
+  return { start: head, end, partial: true, unsatisfiable: false };
+}
+
+/**
+ * SHA-256 of a whole file, read in 256 KiB blocks so it is never held in memory.
+ *
+ * Blocking, and only ever called when a peer explicitly asks for the digest with
+ * X-ChainIt-Want-File-Sha - once per transfer, to gate the assembled file. Hashing it on every
+ * ranged request instead is what made the chunked pipeline quadratic: a 2 GB file at 2 MiB chunks
+ * would have hashed 2 TB.
+ */
+export function sha256FileSync(fullPath: string): string {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(fullPath, 'r');
+  try {
+    const buf = Buffer.alloc(256 * 1024);
+    let pos = 0;
+    for (;;) {
+      const got = fs.readSync(fd, buf, 0, buf.length, pos);
+      if (got <= 0) break;
+      hash.update(buf.subarray(0, got));
+      pos += got;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
 }

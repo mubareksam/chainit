@@ -15,7 +15,8 @@ import {
 import { SystemSnapshot, TransportId } from '../../shared/types';
 import { api } from '../api/client';
 import { LogoBadge } from './Brand';
-import { batteryTint, batteryTooltip, chargeLabel, formatBytes } from '../utils/format';
+import TransferBand from './TransferBand';
+import { batteryKnown, batteryLabel, batteryTint, batteryTooltip, chargeLabel, formatBytes } from '../utils/format';
 
 /**
  * Tray mini-panel: a tiny always-handy dashboard opened from the tray icon
@@ -57,11 +58,25 @@ export const MiniPanel: React.FC = () => {
     }
   }, []);
 
+  /** Asks the engine to stop after the chunk in flight; the verdict comes from the engine, not here. */
+  const cancelTransfer = useCallback(async () => {
+    await act('cancel', async () => {
+      const res = await api.cancelTransfer();
+      if (!res.cancelled) {
+        return res.error || 'Nothing is in flight to cancel.';
+      }
+      const tp = res.transferProgress;
+      const kept =
+        tp && tp.bytesConfirmed > 0 ? ` ${formatBytes(tp.bytesConfirmed)} is held, so a retry resumes.` : '';
+      return `Stopping after the chunk in flight.${kept}`;
+    });
+  }, [act]);
+
   const siblingOn = snapshot?.sibling.enabled ?? false;
   const connected = snapshot?.sibling.connected ?? false;
   const zMounted = snapshot?.sibling.zDriveMounted ?? false;
   const active: TransportId | null = snapshot?.activeTransportId ?? null;
-  const battery = snapshot?.environment.phoneBatteryPct ?? 0;
+  const battery = snapshot ? batteryLabel(snapshot.environment) : '—';
   const locked = snapshot?.environment.phoneScreenLocked ?? false;
   const last = snapshot?.transfers[0];
 
@@ -97,6 +112,14 @@ export const MiniPanel: React.FC = () => {
       </header>
 
       <main className="p-3 space-y-3 flex-1">
+        {/*
+          The same band as the full manager, not a second implementation: two progress widgets reading
+          the same ledger will eventually disagree, and then neither can be trusted. The tray panel is
+          where someone lands *during* a long Bluetooth transfer, so it is exactly where the byte count
+          and the Cancel button have to be.
+        */}
+        <TransferBand progress={snapshot?.transferProgress} onCancel={cancelTransfer} />
+
         {/* Status console */}
         <section className="ci-card-pad space-y-2.5">
           <div className="flex items-center justify-between">
@@ -120,8 +143,10 @@ export const MiniPanel: React.FC = () => {
                 <BatteryCharging
                   className={`w-3 h-3 ${snapshot ? batteryTint(snapshot.environment) : ''}`}
                 />
-                {battery}%
-                {snapshot?.environment.phoneCharging ? ` · ${chargeLabel(snapshot.environment)}` : ''}
+                {battery}
+                {snapshot && batteryKnown(snapshot.environment) && snapshot.environment.phoneCharging
+                  ? ` · ${chargeLabel(snapshot.environment)}`
+                  : ''}
                 {snapshot?.environment.phoneTelemetryLive === false ? ' · stale' : ''}
               </span>
               {locked && <Lock className="w-3.5 h-3.5 text-[var(--ci-amber)]" />}
